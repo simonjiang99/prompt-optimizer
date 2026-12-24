@@ -1,4 +1,5 @@
-FROM node:20-slim AS base
+ARG NODE_VERSION=24.22.1
+FROM node:${NODE_VERSION}-slim AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN npm install -g corepack@latest && corepack enable
@@ -8,27 +9,26 @@ COPY . /app
 WORKDIR /app
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 RUN pnpm run build
-RUN pnpm mcp:build
+RUN pnpm --filter @prompt-optimizer/mcp-server build:docker
 
-FROM nginx:stable-alpine
-# 安装Node.js、htpasswd工具、dos2unix和supervisor
-RUN apk add --no-cache apache2-utils dos2unix supervisor nodejs npm gettext curl
+FROM node:${NODE_VERSION}-alpine
+# 安装htpasswd工具、dos2unix和supervisor
+RUN apk add --no-cache nginx apache2-utils dos2unix supervisor gettext curl
 
 # 安装pnpm
 RUN npm install -g pnpm
 
 # 复制Nginx配置
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 
 # 复制Web应用
 COPY --from=build /app/packages/web/dist /usr/share/nginx/html
 
 # 复制MCP服务器
-COPY --from=build /app/packages/mcp-server/dist /app/mcp-server/dist
-COPY --from=build /app/packages/mcp-server/package.json /app/mcp-server/
-COPY --from=build /app/packages/mcp-server/preload-env.js /app/mcp-server/
+COPY --from=build /app/packages/mcp-server/dist/docker /app/mcp-server/dist
 COPY --from=build /app/packages/mcp-server/preload-env.cjs /app/mcp-server/
-# 复制构建后的包到正确位置
+
+# 复制构建后的包到正确位置（MCP服务器依赖）
 COPY --from=build /app/packages /app/packages
 # 复制必要的node_modules
 COPY --from=build /app/node_modules /app/node_modules

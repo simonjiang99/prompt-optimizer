@@ -1,188 +1,135 @@
 <template>
-    <div class="text-diff theme-textdiff">
-      <!-- 对比模式切换 -->
-      <div class="diff-header theme-textdiff-header" v-if="showHeader">
-        <div class="diff-controls">
-          <button 
-            class="diff-toggle-btn theme-textdiff-toggle"
-            @click="$emit('toggleDiff')"
-            :aria-label="isEnabled ? '关闭对比模式' : '开启对比模式'"
-          >
-            {{ isEnabled ? '关闭对比' : '开启对比' }}
-          </button>
-          
-          <div v-if="isEnabled && compareResult" class="diff-stats">
-            <span class="stat theme-textdiff-stat-added" v-if="compareResult.summary.additions > 0">
-              +{{ compareResult.summary.additions }}
-            </span>
-            <span class="stat theme-textdiff-stat-removed" v-if="compareResult.summary.deletions > 0">
-              -{{ compareResult.summary.deletions }}
-            </span>
-          </div>
-        </div>
-      </div>
-  
-      <!-- 文本内容 -->
-      <div class="text-diff-content theme-textdiff-content flex-1 min-h-0">
-        <template v-if="isEnabled && compareResult">
-          <!-- 对比模式：显示高亮的差异 -->
-          <div class="diff-text">
-            <span
-              v-for="fragment in compareResult.fragments"
-              :key="fragment.index"
-              :class="getFragmentClass(fragment.type)"
-              class="text-fragment"
-            >{{ fragment.text }}</span>
-          </div>
-        </template>
-        
-        <template v-else>
-          <!-- 普通模式：显示原始文本 -->
-          <div class="normal-text">
-            {{ displayText }}
-          </div>
-        </template>
-      </div>
+  <div class="text-diff">
+    <div v-if="compareResult && (compareResult.summary.additions || compareResult.summary.deletions)" class="text-diff__summary">
+      <span v-if="compareResult.summary.additions > 0" class="text-diff__count diff-added">
+        +{{ compareResult.summary.additions }}
+      </span>
+      <span v-if="compareResult.summary.deletions > 0" class="text-diff__count diff-removed">
+        -{{ compareResult.summary.deletions }}
+      </span>
     </div>
-  </template>
-  
-  <script setup lang="ts">
-  import { computed } from 'vue'
-  import type { CompareResult, ChangeType } from '@prompt-optimizer/core'
-  
-  interface Props {
-    /** 原始文本 */
-    originalText: string
-    /** 优化后的文本 */
-    optimizedText: string
-    /** 对比结果 */
-    compareResult?: CompareResult
-    /** 是否启用对比模式 */
-    isEnabled: boolean
-    /** 是否显示头部控制栏 */
-    showHeader?: boolean
-    /** 显示的文本类型：original | optimized */
-    displayMode?: 'original' | 'optimized'
-  }
-  
-  interface Emits {
-    (e: 'toggleDiff'): void
-  }
-  
-  const props = withDefaults(defineProps<Props>(), {
-    showHeader: true,
-    displayMode: 'optimized'
-  })
-  
-  defineEmits<Emits>()
-  
-  const displayText = computed(() => {
-    return props.displayMode === 'original' ? props.originalText : props.optimizedText
-  })
-  
-  const getFragmentClass = (type: ChangeType): string => {
+
+    <NScrollbar class="text-diff-content">
+      <div v-if="compareResult" class="diff-text">
+        <span
+          v-for="fragment in compareResult.fragments"
+          :key="fragment.index"
+          :class="getFragmentClass(fragment.type)"
+          class="text-fragment"
+        >{{ fragment.text }}</span>
+      </div>
+    </NScrollbar>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { NScrollbar } from 'naive-ui'
+import type { CompareResult, ChangeType } from '@prompt-optimizer/core'
+
+interface Props {
+  originalText: string
+  optimizedText: string
+  compareResult: CompareResult
+}
+
+defineProps<Props>()
+
+const getFragmentClass = (type: ChangeType): string => {
   switch (type) {
     case 'added':
-      return 'theme-textdiff-added'
+      return 'diff-added'
     case 'removed':
-      return 'theme-textdiff-removed'
+      return 'diff-removed'
     case 'unchanged':
     default:
-      return 'theme-textdiff-unchanged'
+      return 'diff-unchanged'
   }
 }
-  </script>
-  
-  <style scoped>
+</script>
+
+<style scoped>
 .text-diff {
-  /* 使用 flex 布局自适应父容器高度 */
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-surface);
+  box-shadow: none;
+}
+
+.text-diff__summary {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--ui-space-2);
+  padding: var(--ui-space-2) var(--ui-space-3);
+  border-bottom: 1px solid var(--ui-divider);
+  background: var(--ui-surface-subtle);
+}
+
+.text-diff__count {
+  padding-inline: var(--ui-space-2);
+  border: 1px solid color-mix(in srgb, var(--diff-color) 30%, var(--ui-border));
+  border-radius: var(--ui-radius-pill);
+  font: 600 var(--ui-text-xs)/1.7 var(--ui-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-diff :deep(.text-diff-content) {
   flex: 1;
   min-height: 0;
-  border-radius: 8px;
 }
 
-.diff-header {
-  flex-shrink: 0;
-  padding: 12px 16px;
-  border-bottom: 1px solid currentColor;
-  border-opacity: 0.2;
-}
-
-.diff-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.diff-toggle-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-
-.diff-stats {
-  display: flex;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.stat {
-  padding: 2px 6px;
-  border-radius: 4px;
-}
-
-.text-diff-content {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  position: relative;
-  box-sizing: border-box; /* 确保内边距被计算在高度之内 */
-  padding-bottom: 3rem;   /* 将缓冲区作为内边距，从根本上解决问题 */
-}
-
-.diff-text,
-.normal-text {
-  padding: 0.75rem 1rem; /* 移除底部填充，改用伪元素实现 */
-  line-height: 1.6;
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", Menlo, monospace;
-  font-size: 1rem;
+.diff-text {
+  padding: var(--ui-space-3) var(--ui-space-4);
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-text-sm);
+  line-height: 1.7;
   white-space: pre-wrap;
-  word-break: break-word;
-  /* 确保内容可以正常显示和滚动 */
-  width: 100%;
-  box-sizing: border-box;
+  overflow-wrap: anywhere;
 }
 
-.text-fragment {
-  position: relative;
-  border-radius: 2px;
+.diff-added {
+  --diff-color: var(--ui-success);
+  background: var(--ui-success-soft);
+}
+
+.diff-removed {
+  --diff-color: var(--ui-error);
+  background: var(--ui-error-soft);
+}
+
+.diff-added, .diff-removed {
+  color: color-mix(in srgb, var(--diff-color) 62%, var(--ui-text-1));
+}
+
+.text-fragment:is(.diff-added, .diff-removed) {
   padding: 1px 2px;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
-/* 添加删除线样式 */
-:deep(.theme-textdiff-removed) {
+.text-fragment.diff-added {
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.text-fragment.diff-removed {
   text-decoration: line-through;
 }
 
-/* 响应式设计 */
+.diff-unchanged {
+  color: var(--ui-text-2);
+}
+
 @media (max-width: 768px) {
-  .diff-controls {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  
-  .diff-stats {
-    justify-content: center;
+  .diff-text {
+    padding-inline: var(--ui-space-3);
+    font-size: var(--ui-text-xs);
   }
 }
 </style>

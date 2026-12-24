@@ -7,7 +7,21 @@ import { IStorageProvider } from './types';
 export class StorageAdapter implements IStorageProvider {
   private locks: Map<string, Promise<void>> = new Map();
 
-  constructor(private readonly baseProvider: IStorageProvider) {}
+  readonly compareAndSetItem?: IStorageProvider['compareAndSetItem'];
+  readonly getEntriesByPrefix?: IStorageProvider['getEntriesByPrefix'];
+  readonly deleteByPrefix?: IStorageProvider['deleteByPrefix'];
+
+  constructor(private readonly baseProvider: IStorageProvider) {
+    if (baseProvider.compareAndSetItem) {
+      this.compareAndSetItem = baseProvider.compareAndSetItem.bind(baseProvider);
+    }
+    if (baseProvider.getEntriesByPrefix) {
+      this.getEntriesByPrefix = baseProvider.getEntriesByPrefix.bind(baseProvider);
+    }
+    if (baseProvider.deleteByPrefix) {
+      this.deleteByPrefix = baseProvider.deleteByPrefix.bind(baseProvider);
+    }
+  }
 
   // 基础方法直接代理
   async getItem(key: string): Promise<string | null> {
@@ -100,39 +114,47 @@ export class StorageAdapter implements IStorageProvider {
    * 使用队列机制避免死锁和锁泄漏
    */
   private async acquireLock(key: string): Promise<() => void> {
-    // 如果已有锁，等待它完成
-    const existingLock = this.locks.get(key);
-    if (existingLock) {
+    // 持续循环等待直到当前无持有者，防止 3+ 并发同时唤醒并双进临界区
+    while (this.locks.has(key)) {
+      const existingLock = this.locks.get(key);
+      if (!existingLock) break;
       try {
         await existingLock;
-      } catch (error) {
-        // 忽略前一个操作的错误，继续获取锁
+      } catch {
+        // 忽略前一个操作的超时错误，重新竞争锁
       }
     }
 
     // 创建新锁
     let releaseLock: () => void;
-    const lockPromise = new Promise<void>((resolve, reject) => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const lockPromise = new Promise<void>((resolve) => {
       let released = false;
-      
+
       releaseLock = () => {
         if (!released) {
           released = true;
-          this.locks.delete(key);
+          if (timeoutId !== undefined) clearTimeout(timeoutId);
+          if (this.locks.get(key) === lockPromise) {
+            this.locks.delete(key);
+          }
           resolve();
         }
       };
-      
-      // 设置超时防止死锁
-      setTimeout(() => {
+
+      // 超时释放锁防止死锁；直接 resolve 避免无等待者时产生未捕获拒绝
+      timeoutId = setTimeout(() => {
         if (!released) {
           released = true;
-          this.locks.delete(key);
-          reject(new Error(`Lock timeout for key: ${key}`));
+          if (this.locks.get(key) === lockPromise) {
+            this.locks.delete(key);
+          }
+          console.warn(`[StorageAdapter] Lock timeout for key: ${key}`);
+          resolve();
         }
-      }, 30000); // 30秒超时
+      }, 30000);
     });
-    
+
     this.locks.set(key, lockPromise);
     return releaseLock!;
   }

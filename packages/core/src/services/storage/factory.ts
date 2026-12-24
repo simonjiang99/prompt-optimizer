@@ -2,8 +2,9 @@ import { IStorageProvider } from './types';
 import { LocalStorageProvider } from './localStorageProvider';
 import { DexieStorageProvider } from './dexieStorageProvider';
 import { MemoryStorageProvider } from './memoryStorageProvider';
+import { StorageError } from './errors';
 
-export type StorageType = 'localStorage' | 'dexie' | 'memory' | 'file';
+export type StorageType = 'localStorage' | 'dexie' | 'memory' | 'file' | 'sqlite';
 
 /**
  * 存储工厂类
@@ -35,10 +36,20 @@ export class StorageFactory {
         instance = new MemoryStorageProvider();
         break;
       case 'file':
-        throw new Error('File storage must be created directly with FileStorageProvider constructor');
-        break;
+        throw new StorageError(
+          'File storage must be created directly with FileStorageProvider constructor',
+          'config',
+        );
+      case 'sqlite':
+        throw new StorageError(
+          'SQLite storage must be created via @prompt-optimizer/core/node with an explicit database path',
+          'config',
+        );
       default:
-        throw new Error(`Unsupported storage type: ${type}`);
+        throw new StorageError(`Unsupported storage type: ${type}`, 'config', {
+          details: `Unsupported storage type: ${type}`,
+          storageType: type
+        });
     }
 
     // 缓存实例
@@ -82,6 +93,12 @@ export class StorageFactory {
     // 检查 Electron 环境支持文件存储
     if (typeof process !== 'undefined' && process.versions?.electron) {
       types.push('file');
+    }
+
+    // Node-only entry; never import the driver into this browser-safe factory.
+    if (typeof window === 'undefined' && typeof process !== 'undefined' &&
+        Number(process.versions?.node?.split('.')[0]) >= 24) {
+      types.push('sqlite');
     }
 
     return types;

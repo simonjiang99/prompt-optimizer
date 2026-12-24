@@ -1,3 +1,22 @@
+const { createStreamRegistry } = require('./stream-runtime');
+const streamRegistry = createStreamRegistry();
+/*
+ * Prompt Optimizer - AI提示词优化工具
+ * Copyright (C) 2025 linshenkx
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, version 3 of the License.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 // 在所有其他模块之前初始化日志系统
 const ConsoleLogger = require('./config/console-logger');
 const consoleLogger = new ConsoleLogger();
@@ -5,16 +24,55 @@ const consoleLogger = new ConsoleLogger();
 // 立即设置全局错误处理器，确保任何异常都能被记录
 consoleLogger.setupGlobalErrorHandlers();
 
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+console.info('[prompt-optimizer/runtime]', {
+  node: process.versions.node,
+  electron: process.versions.electron,
+});
+
+const { app, BrowserWindow, ipcMain, shell, session, Menu, nativeImage, nativeTheme, dialog, safeStorage } = require('electron');
+const { ChatGPTSubscription } = require('./config/chatgpt-subscription');
+const { ChatGPTSessionStore } = require('./config/chatgpt-session-store');
 const { autoUpdater } = require('electron-updater');
+const { createShutdownController, createWillQuitStorageCloser, requestWorkspaceSave } = require('./config/shutdown');
 const {
   buildReleaseUrl,
+  resolveUpdateRepositoryConfig,
   validateVersion,
   IPC_EVENTS,
   PREFERENCE_KEYS,
   DEFAULT_CONFIG
 } = require('./config/update-config');
+const {
+  createManualUpdateRequiredError,
+  getUpdateDeliveryPolicy,
+  isManualReleaseDelivery,
+} = require('./config/update-delivery-policy');
+const { createGlobalDispatcherFromProxyDecision } = require('./config/proxy-dispatcher');
+const { NetworkSettingsStore } = require('./config/network-settings');
+const { ModelNetworkDispatcher } = require('./config/model-network');
+const { discoverDesktopLocalServices, fetchDesktopLocalServiceModels } = require('./config/local-discovery');
+const {
+  buildAppMenuTemplate,
+  getPageZoomShortcutAction,
+} = require('./config/app-menu');
+const {
+  resolveInitialThemePreference,
+  resolveThemeSyncPayload,
+  buildMainWindowChromeOptions,
+  applyWindowChromeTheme,
+} = require('./config/window-chrome');
+const {
+  DEFAULT_PAGE_ZOOM_LEVEL,
+  VISUAL_ZOOM_LIMITS,
+  applyPageZoomAction,
+  getPageZoomActionFromDirection,
+} = require('./config/page-zoom');
+const { showStorageStartupErrorDialog } = require('./config/storage-startup-error');
+const { setupRemoteStorageHandlers } = require('./remote-storage');
 const path = require('path');
+const { pathToFileURL } = require('node:url');
+const desktopDevUrl = 'http://localhost:18181/';
+const webDistPath = path.join(__dirname, 'web-dist/index.html');
 
 // 确定正确的配置文件路径
 // 在生产环境中，优先从exe所在目录查找.env.local文件
@@ -37,14 +95,36 @@ require('dotenv').config({ path: envPath });
 const {
   PreferenceService,
   createModelManager,
+  TextAdapterRegistry,
+  createVideoService,
   createTemplateManager,
   createHistoryManager,
   createLLMService,
   createPromptService,
+  createImageUnderstandingService,
+  createImageModelManager,
+  createImageAdapterRegistry,
+  createImageService,
   createTemplateLanguageService,
   createDataManager,
-  FileStorageProvider,
+  createContextRepo,
+  FavoriteManager,
+  safeSerializeForIPC,
+  runStorageStartupSafetyCheck,
+  writeStartupRepairReport,
+  // 导入共享的环境变量扫描常量
+  CUSTOM_API_PATTERN,
+  SUFFIX_PATTERN,
+  MAX_SUFFIX_LENGTH,
+  GLOBAL_SETTINGS_STORAGE_KEY,
 } = require('@prompt-optimizer/core');
+const {
+  openDesktopStorage,
+  DESKTOP_DATABASE_FILENAME,
+  DESKTOP_STORAGE_WAL_UNSUPPORTED_REASON,
+} = require('@prompt-optimizer/core/node');
+const { createElectronImageInputConverter } = require('./config/image-input-normalizer');
+const convertImageInputWithElectronNativeImage = createElectronImageInputConverter(nativeImage);
 
 /**
  * 安全序列化函数，用于清理Vue响应式对象
@@ -52,46 +132,205 @@ const {
  *
  * 这个函数解决的是IPC序列化问题，与存储层的数据一致性问题是不同的：
  * - IPC问题：Vue响应式对象无法被Electron序列化传递
- * - 存储问题：FileStorageProvider的数据一致性和恢复机制
+ * - 存储问题：SQLite事务的数据一致性和恢复机制
  */
-function safeSerialize(obj) {
-  if (obj === null || obj === undefined) {
-    return obj;
-  }
+const safeSerialize = safeSerializeForIPC;
 
-  // 对于基本类型，直接返回
-  if (typeof obj !== 'object') {
-    return obj;
+let mainWindow;
+let chatgptSubscription;
+let networkSettingsStore;
+let modelNetwork;
+let networkRestarting = false;
+let modelManager, templateManager, historyManager, llmService, promptService, templateLanguageService, preferenceService, dataManager, contextRepo, favoriteManager;
+let imageModelManager, imageService, imageUnderstandingService;
+let imageAdapterRegistry; // 全局引用以供 IPC 处理器使用
+let storageProvider; // 全局存储提供器引用，用于退出时保存数据
+
+// UI 当前语言（由渲染进程 i18n 选择决定）。
+// 说明：Electron 默认不会为输入框提供浏览器那种右键编辑菜单，
+// 我们在主进程中自行弹出菜单，并用该 locale 来决定菜单文案。
+let uiLocale = null;
+let currentWindowThemeSync = null;
+let nativeThemeSyncBound = false;
+
+const SUPPORTED_UI_LOCALES = new Set(['zh-CN', 'zh-TW', 'en-US']);
+
+function normalizeUiLocale(locale) {
+  if (typeof locale !== 'string' || !locale) return null;
+  if (SUPPORTED_UI_LOCALES.has(locale)) return locale;
+
+  const lower = locale.toLowerCase();
+  if (lower.startsWith('zh')) {
+    // Covers: zh-TW / zh-HK / zh-Hant, etc.
+    if (lower.includes('tw') || lower.includes('hk') || lower.includes('hant')) return 'zh-TW';
+    return 'zh-CN';
   }
+  if (lower.startsWith('en')) return 'en-US';
+  return null;
+}
+
+function getCurrentUiLocale() {
+  const fromUi = normalizeUiLocale(uiLocale);
+  if (fromUi) return fromUi;
 
   try {
-    return JSON.parse(JSON.stringify(obj));
-  } catch (error) {
-    console.error('[IPC Serialization] Failed to serialize object:', error);
-    throw new Error(`Failed to serialize object for IPC: ${error.message}`);
+    const fromSystem = typeof app.getLocale === 'function' ? app.getLocale() : null;
+    return normalizeUiLocale(fromSystem) || 'en-US';
+  } catch (_e) {
+    return 'en-US';
   }
 }
 
-let mainWindow;
-let modelManager, templateManager, historyManager, llmService, promptService, templateLanguageService, preferenceService, dataManager;
-let storageProvider; // 全局存储提供器引用，用于退出时保存数据
-let isQuitting = false; // 防止重复保存数据的标志
-let isUpdaterQuitting = false; // 标识是否为更新安装退出，跳过数据保存
-let forceQuitTimer = null; // 强制退出定时器
-const MAX_SAVE_TIME = 5000; // 最大保存时间：5秒
-let emergencyExitTimer = null; // 应急退出定时器
-const EMERGENCY_EXIT_TIME = 10000; // 应急退出时间：10秒
+const CONTEXT_MENU_LABELS = {
+  'zh-CN': {
+    undo: '撤销',
+    redo: '重做',
+    cut: '剪切',
+    copy: '复制',
+    paste: '粘贴',
+    selectAll: '全选',
+  },
+  'zh-TW': {
+    undo: '復原',
+    redo: '重做',
+    cut: '剪下',
+    copy: '複製',
+    paste: '貼上',
+    selectAll: '全選',
+  },
+  'en-US': {
+    undo: 'Undo',
+    redo: 'Redo',
+    cut: 'Cut',
+    copy: 'Copy',
+    paste: 'Paste',
+    selectAll: 'Select All',
+  },
+};
 
-// 应急退出机制：无论如何都要在10秒内退出
-function setupEmergencyExit() {
-  if (emergencyExitTimer) {
-    clearTimeout(emergencyExitTimer);
+function getContextMenuLabels(locale) {
+  const normalized = normalizeUiLocale(locale) || 'en-US';
+  return CONTEXT_MENU_LABELS[normalized] || CONTEXT_MENU_LABELS['en-US'];
+}
+let isUpdaterQuitting = false;
+
+const UNSAVED_WORKSPACE_DIALOG = {
+  'en-US': {
+    message: 'Workspace or application data could not be saved.',
+    buttons: ['Keep open', 'Exit anyway'],
+  },
+  'zh-CN': {
+    message: '工作区或应用数据保存失败。',
+    buttons: ['保持打开', '仍然退出'],
+  },
+  'zh-TW': {
+    message: '工作區或應用程式資料儲存失敗。',
+    buttons: ['保持開啟', '仍然結束'],
+  },
+};
+
+async function saveBeforeExit(win) {
+  try {
+    await requestWorkspaceSave(ipcMain, win, 5000);
+  } finally {
+    await storageProvider?.flush();
+  }
+}
+
+const shutdown = createShutdownController({
+  app,
+  getWindow: () => mainWindow,
+  isInstallingUpdate: () => isUpdaterQuitting,
+  save: saveBeforeExit,
+  confirmDiscard: async (win) => {
+    const options = {
+      type: 'warning', defaultId: 0, cancelId: 0,
+      ...UNSAVED_WORKSPACE_DIALOG[getCurrentUiLocale()],
+    };
+    const result = win && !win.isDestroyed()
+      ? await dialog.showMessageBox(win, options)
+      : await dialog.showMessageBox(options);
+    return result.response === 1;
+  },
+});
+
+// === System Proxy → Undici Global Dispatcher (A1 方案) ===
+// 说明：在主进程中尽量早地设置 undici 全局代理分发器，使 Node/SDK 请求复用系统代理。
+// 安全：任意步骤失败将优雅跳过，绝不影响启动流程。
+async function setupGlobalProxyDispatcherFromSystem() {
+  // 动态加载 undici，兼容不同 Node/Electron 版本
+  let undici;
+  try {
+    try {
+      undici = require('undici');
+    } catch (_) {
+      undici = require('node:undici');
+    }
+  } catch (e) {
+    console.log('[Proxy] undici 不可用，跳过全局代理设置');
+    return; // 无 undici 时直接跳过，不影响启动
   }
 
-  emergencyExitTimer = setTimeout(() => {
-    console.error('[DESKTOP] EMERGENCY EXIT: Force terminating process after 10 seconds');
-    process.exit(1); // 强制终止进程
-  }, EMERGENCY_EXIT_TIME);
+  const { setGlobalDispatcher, ProxyAgent, Agent } = undici || {};
+  if (!setGlobalDispatcher || !ProxyAgent) {
+    console.log('[Proxy] undici 不支持 setGlobalDispatcher/ProxyAgent，跳过');
+    return;
+  }
+
+  // 解析 Electron 系统代理（包含 PAC/WPAD）
+  // 选择常见外网目标进行解析；解析失败则回退为直连。
+  let proxyDecision = 'DIRECT';
+  let rawResolve = 'DIRECT';
+  try {
+    // 确保 session 可用（需在 app ready 之后调用）
+    const targetUrl = 'https://www.example.com';
+    const result = await session.defaultSession.resolveProxy(targetUrl);
+    // result 形如："PROXY host:port; SOCKS5 host:port; DIRECT"
+    rawResolve = result || 'DIRECT';
+    proxyDecision = rawResolve.split(';')[0].trim();
+  } catch (e) {
+    console.log('[Proxy] 解析系统代理失败，使用直连:', e && e.message);
+    proxyDecision = 'DIRECT';
+  }
+
+  // 将代理决策映射为 undici 的代理 URL
+  // 支持：PROXY/HTTPS/SOCKS/SOCKS5/DIRECT
+  let mappedProxyUrl = 'DIRECT';
+  try {
+    const { dispatcher, mappedProxyUrl: resolvedProxyUrl } = createGlobalDispatcherFromProxyDecision({
+      Agent,
+      ProxyAgent,
+      proxyDecision
+    });
+    mappedProxyUrl = resolvedProxyUrl;
+    setGlobalDispatcher(dispatcher);
+    // 基础日志（始终输出）
+    console.log('[Proxy] 系统代理解析结果(raw):', rawResolve);
+    console.log('[Proxy] 选用决策(decision):', proxyDecision);
+    console.log('[Proxy] undici 全局代理:', mappedProxyUrl);
+    if (mappedProxyUrl !== 'DIRECT') {
+      console.log('[Proxy] localhost / 局域网 / 私网地址将绕过代理直连');
+    }
+
+    // 诊断信息（仅在环境变量开启时输出）
+    const debug = process.env.DEBUG_PROXY === '1' || process.env.PROXY_DEBUG === '1';
+    if (debug) {
+      console.log('[Proxy][DEBUG] 环境变量: HTTPS_PROXY=', process.env.HTTPS_PROXY || '');
+      console.log('[Proxy][DEBUG] 环境变量: HTTP_PROXY =', process.env.HTTP_PROXY || '');
+      console.log('[Proxy][DEBUG] 环境变量: NO_PROXY   =', process.env.NO_PROXY || '');
+      console.log('[Proxy][DEBUG] Node/Electron 版本:', {
+        node: process.versions.node,
+        electron: process.versions.electron,
+        chrome: process.versions.chrome
+      });
+    }
+  } catch (e) {
+    console.log('[Proxy] 设置全局代理分发器失败，使用直连:', e && e.message);
+    try {
+      const { Agent } = undici;
+      if (Agent) setGlobalDispatcher(new Agent());
+    } catch (_) { /* no-op */ }
+  }
 }
 
 async function initializePreferenceService(storageProvider) {
@@ -113,6 +352,34 @@ function setupPreferenceHandlers() {
   ipcMain.handle('preference-set', async (event, key, value) => {
     try {
       await preferenceService.set(key, value);
+      if (key.startsWith('session/')) await storageProvider.flush();
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('preference-delete', async (event, key) => {
+    try {
+      await preferenceService.delete(key);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('preference-keys', async () => {
+    try {
+      const result = await preferenceService.keys();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('preference-clear', async () => {
+    try {
+      await preferenceService.clear();
       return createSuccessResponse(null);
     } catch (error) {
       return createErrorResponse(error);
@@ -151,7 +418,7 @@ function setupPreferenceHandlers() {
 
   ipcMain.handle('preference-getDataType', async (event) => {
     try {
-      const result = preferenceService.getDataType();
+      const result = await preferenceService.getDataType();
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -170,7 +437,46 @@ function setupPreferenceHandlers() {
   });
 }
 
-function createWindow() {
+async function resolveStartupWindowTheme() {
+  if (currentWindowThemeSync) {
+    return currentWindowThemeSync;
+  }
+
+  let rawGlobalSettings = null;
+  if (preferenceService && typeof preferenceService.get === 'function') {
+    try {
+      rawGlobalSettings = await preferenceService.get(GLOBAL_SETTINGS_STORAGE_KEY, null);
+    } catch (error) {
+      console.warn('[Main Process] Failed to read saved theme preference for startup chrome:', error);
+    }
+  }
+
+  currentWindowThemeSync = resolveInitialThemePreference(
+    rawGlobalSettings,
+    Boolean(nativeTheme?.shouldUseDarkColors),
+  );
+  return currentWindowThemeSync;
+}
+
+function bindNativeThemeAutoSync() {
+  if (nativeThemeSyncBound || !nativeTheme || typeof nativeTheme.on !== 'function') return;
+  nativeThemeSyncBound = true;
+  nativeTheme.on('updated', () => {
+    if (!currentWindowThemeSync || currentWindowThemeSync.selectedThemeId !== 'auto') return;
+    currentWindowThemeSync = resolveThemeSyncPayload(
+      { selectedThemeId: 'auto' },
+      Boolean(nativeTheme.shouldUseDarkColors),
+    );
+    applyWindowChromeTheme({
+      win: mainWindow,
+      nativeTheme,
+      platform: process.platform,
+      themeSync: currentWindowThemeSync,
+    });
+  });
+}
+
+async function createWindow() {
   // Create the browser window.
   // 根据平台选择合适的图标文件
   let iconPath;
@@ -195,10 +501,20 @@ function createWindow() {
     console.warn('[Main Process] Icon file not found:', iconPath);
   }
 
+  const initialTheme = await resolveStartupWindowTheme();
+  if (nativeTheme && typeof initialTheme.nativeThemeSource === 'string') {
+    nativeTheme.themeSource = initialTheme.nativeThemeSource;
+  }
+  bindNativeThemeAutoSync();
+
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     icon: iconPath, // 设置窗口图标
+    ...buildMainWindowChromeOptions({
+      platform: process.platform,
+      palette: initialTheme,
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -206,14 +522,97 @@ function createWindow() {
     },
   });
 
+  if (process.platform !== 'darwin' && typeof mainWindow.setMenuBarVisibility === 'function') {
+    mainWindow.setMenuBarVisibility(false);
+  }
+
+  const notifyFullscreenChange = (isFullscreen) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('window-fullscreen-changed', Boolean(isFullscreen));
+  };
+  mainWindow.on('enter-full-screen', () => notifyFullscreenChange(true));
+  mainWindow.on('leave-full-screen', () => notifyFullscreenChange(false));
+
+  const handlePageZoomAction = (action, targetWebContents = mainWindow?.webContents) => {
+    applyPageZoomAction(targetWebContents, action);
+  };
+
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      buildAppMenuTemplate({
+        isMac: process.platform === 'darwin',
+        onPageZoomAction: handlePageZoomAction,
+      })
+    )
+  );
+  mainWindow.webContents.setZoomLevel(DEFAULT_PAGE_ZOOM_LEVEL);
+  void mainWindow.webContents
+    .setVisualZoomLevelLimits(VISUAL_ZOOM_LIMITS.minimum, VISUAL_ZOOM_LIMITS.maximum)
+    .catch((error) => {
+      console.warn('[Main Process] Failed to keep visual zoom locked:', error);
+    });
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    const action = getPageZoomShortcutAction(input);
+    if (!action) return;
+
+    event.preventDefault();
+    handlePageZoomAction(action);
+  });
+
+  // Keep pinch zoom disabled so keyboard/menu reset stays authoritative.
+  // Wheel-based page zoom still arrives through Electron's zoom-changed event.
+  mainWindow.webContents.on('zoom-changed', (_event, zoomDirection) => {
+    const action = getPageZoomActionFromDirection(zoomDirection);
+    if (!action) return;
+    handlePageZoomAction(action);
+  });
+
+  // Enable native-like context menu for text inputs (cut/copy/paste/selectAll).
+  // Electron doesn't provide this by default, which makes right-click paste
+  // unavailable on Windows.
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    const isEditable = Boolean(params.isEditable);
+    const selectionText = typeof params.selectionText === 'string' ? params.selectionText : '';
+    const hasSelection = selectionText.trim().length > 0;
+
+    const labels = getContextMenuLabels(getCurrentUiLocale());
+
+    // Avoid showing an empty menu on right-click.
+    if (!isEditable && !hasSelection) return;
+
+    const editFlags = params.editFlags || {};
+
+    const template = isEditable
+      ? [
+          { label: labels.undo, role: 'undo', enabled: Boolean(editFlags.canUndo) },
+          { label: labels.redo, role: 'redo', enabled: Boolean(editFlags.canRedo) },
+          { type: 'separator' },
+          { label: labels.cut, role: 'cut', enabled: Boolean(editFlags.canCut) },
+          { label: labels.copy, role: 'copy', enabled: Boolean(editFlags.canCopy) },
+          { label: labels.paste, role: 'paste', enabled: Boolean(editFlags.canPaste) },
+          { type: 'separator' },
+          { label: labels.selectAll, role: 'selectAll', enabled: Boolean(editFlags.canSelectAll) },
+        ]
+      : [
+          { label: labels.copy, role: 'copy', enabled: hasSelection },
+          { type: 'separator' },
+          { label: labels.selectAll, role: 'selectAll' },
+        ];
+
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: mainWindow, x: params.x, y: params.y });
+  });
+
   // In development, we can point to the vite dev server
   if (process.env.NODE_ENV === 'development') {
     console.log('[Main Process] Running in development mode, loading from Vite dev server');
-    mainWindow.loadURL('http://localhost:18181');
+    mainWindow.loadURL(desktopDevUrl);
     mainWindow.webContents.openDevTools();
   } else {
     // In production, load the built file from the web package
-    const webDistPath = path.join(__dirname, 'web-dist/index.html');
     console.log('[Main Process] Loading web app from:', webDistPath);
     if (require('fs').existsSync(webDistPath)) {
       mainWindow.loadFile(webDistPath);
@@ -223,54 +622,11 @@ function createWindow() {
     }
   }
 
-  // 窗口关闭前保存数据
-  mainWindow.on('close', async (event) => {
-    // 如果是更新安装退出，直接关闭窗口，不保存数据
-    if (isUpdaterQuitting) {
-      console.log('[DESKTOP] Updater quit detected, skipping data save');
-      return;
-    }
-
-    if (!isQuitting && storageProvider && typeof storageProvider.flush === 'function') {
-      event.preventDefault(); // 阻止立即关闭
-      isQuitting = true; // 设置退出标志
-
-      // 启动应急退出机制
-      setupEmergencyExit();
-
-      // 设置强制退出定时器，确保程序不会卡住
-      forceQuitTimer = setTimeout(() => {
-        console.warn('[DESKTOP] Force closing window due to timeout');
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.destroy();
-        }
-      }, MAX_SAVE_TIME);
-
-      try {
-        console.log('[DESKTOP] Saving data before window close...');
-        await Promise.race([
-          storageProvider.flush(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Save timeout')), MAX_SAVE_TIME - 1000)
-          )
-        ]);
-        console.log('[DESKTOP] Data saved successfully');
-      } catch (error) {
-        console.error('[DESKTOP] Failed to save data before close:', error);
-      } finally {
-        if (forceQuitTimer) {
-          clearTimeout(forceQuitTimer);
-          forceQuitTimer = null;
-        }
-        if (emergencyExitTimer) {
-          clearTimeout(emergencyExitTimer);
-          emergencyExitTimer = null;
-        }
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.destroy();
-        }
-      }
-    }
+  shutdown.resetApproval();
+  mainWindow.on('close', shutdown.onClose);
+  mainWindow.webContents.on('will-prevent-unload', () => {
+    shutdown.resetApproval();
+    isUpdaterQuitting = false;
   });
 
   // Emitted when the window is closed.
@@ -281,51 +637,92 @@ function createWindow() {
 }
 
 async function initializeServices() {
+  let startupStage = 'storage';
   try {
     console.log('[Main Process] Initializing core services...');
     
     // 设置环境变量，确保主进程能访问API密钥
     // 这些环境变量应该在启动桌面应用之前设置
     console.log('[Main Process] Checking environment variables...');
-    const envVars = [
+
+    // 静态环境变量
+    const staticEnvVars = [
       'VITE_OPENAI_API_KEY',
-      'VITE_GEMINI_API_KEY', 
+      'VITE_GEMINI_API_KEY',
+      'VITE_ANTHROPIC_API_KEY',
       'VITE_DEEPSEEK_API_KEY',
       'VITE_SILICONFLOW_API_KEY',
       'VITE_ZHIPU_API_KEY',
+      'VITE_DASHSCOPE_API_KEY',
+      'VITE_OPENROUTER_API_KEY',
+      'VITE_MODELSCOPE_API_KEY',
       'VITE_CUSTOM_API_KEY',
       'VITE_CUSTOM_API_BASE_URL',
-      'VITE_CUSTOM_API_MODEL'
+      'VITE_CUSTOM_API_MODEL',
+      'VITE_CUSTOM_API_PARAMS',
+      'VITE_CUSTOM_API_HEADERS'
     ];
-    
+
+    // 扫描动态自定义模型环境变量
+    // 使用统一的正则表达式模式和验证规则
+
+    const dynamicEnvVars = Object.keys(process.env).filter(key => {
+      const match = key.match(CUSTOM_API_PATTERN);
+      if (!match) return false;
+
+      const [, , suffix] = match;
+      return suffix && suffix.length <= MAX_SUFFIX_LENGTH && SUFFIX_PATTERN.test(suffix);
+    });
+
+    const allEnvVars = [...staticEnvVars, ...dynamicEnvVars];
+
     let hasApiKeys = false;
-    envVars.forEach(envVar => {
+    allEnvVars.forEach(envVar => {
       const value = process.env[envVar];
       if (value) {
-        console.log(`[Main Process] Found ${envVar}: ${value.substring(0, 10)}...`);
+        console.log(`[Main Process] Found ${envVar}: [CONFIGURED]`);
         hasApiKeys = true;
       } else {
         console.log(`[Main Process] Missing ${envVar}`);
       }
     });
+
+    if (dynamicEnvVars.length > 0) {
+      console.log(`[Main Process] Found ${dynamicEnvVars.length} dynamic custom model environment variables`);
+    }
     
     if (!hasApiKeys) {
       console.warn('[Main Process] No API keys found in environment variables.');
       console.warn('[Main Process] Please set environment variables before starting the desktop app.');
-      console.warn('[Main Process] Example: VITE_OPENAI_API_KEY=your_key_here npm start');
+      console.warn('[Main Process] Examples:');
+      console.warn('[Main Process]   VITE_OPENAI_API_KEY=your_key_here npm start');
+      console.warn('[Main Process]   VITE_CUSTOM_API_KEY_qwen3=your_qwen_key npm start');
+      console.warn('[Main Process]   VITE_CUSTOM_API_KEY_claude=your_claude_key npm start');
     }
     
-    console.log('[DESKTOP] Creating file storage provider for desktop environment');
+    console.log('[DESKTOP] Opening SQLite storage for desktop environment');
 
     // 使用标准用户数据目录，支持自动更新
     const userDataPath = app.getPath('userData');
     console.log('[DESKTOP] Using standard user data directory for auto-update compatibility:', userDataPath);
-    storageProvider = new FileStorageProvider(userDataPath);
+    // Do not expose services until the copy, verification and migration marker commit together.
+    const openedStorage = await openDesktopStorage(userDataPath);
+    storageProvider = openedStorage.provider;
+    startupStage = 'services';
+    console.log('[DESKTOP] Storage ready:', openedStorage.migration);
+    const startupRepairReport = await runStorageStartupSafetyCheck(storageProvider);
+    await writeStartupRepairReport(storageProvider, startupRepairReport);
     
     await initializePreferenceService(storageProvider);
     
     console.log('[DESKTOP] Creating model manager...');
-    modelManager = createModelManager(storageProvider);
+    chatgptSubscription = new ChatGPTSubscription({
+      store: new ChatGPTSessionStore(userDataPath, safeStorage),
+      openBrowser: url => shell.openExternal(url),
+      syncModels: (ref, models) => modelManager.syncSubscriptionModels(ref, models),
+    });
+    const textRegistry = new TextAdapterRegistry(chatgptSubscription);
+    modelManager = createModelManager(storageProvider, textRegistry);
     
     console.log('[DESKTOP] Creating template language service...');
     templateLanguageService = createTemplateLanguageService(preferenceService);
@@ -341,15 +738,62 @@ async function initializeServices() {
     
     console.log('[DESKTOP] Initializing model manager...');
     await modelManager.ensureInitialized();
+    try {
+      await chatgptSubscription.restore();
+    } catch {
+      console.warn('[Desktop] ChatGPT subscription could not be restored.');
+    }
+    // 图像模型管理器
+    console.log('[DESKTOP] Creating image model manager...');
+    imageAdapterRegistry = createImageAdapterRegistry();
+    imageModelManager = createImageModelManager(storageProvider, imageAdapterRegistry);
+    await imageModelManager.ensureInitialized();
     
+    // 在创建任何网络相关服务前，先根据系统代理设置 undici 全局分发器
+    await setupGlobalProxyDispatcherFromSystem();
+    networkSettingsStore = new NetworkSettingsStore(userDataPath);
+    await networkSettingsStore.load();
+    const undici = require('undici');
+    modelNetwork = new ModelNetworkDispatcher({
+      settings: networkSettingsStore.snapshot().active,
+      fallbackDispatcher: undici.getGlobalDispatcher(),
+      Agent: undici.Agent,
+      ProxyAgent: undici.ProxyAgent,
+      Socks5ProxyAgent: undici.Socks5ProxyAgent,
+      resolveProxy: url => session.defaultSession.resolveProxy(url),
+    });
+    undici.setGlobalDispatcher(modelNetwork);
+
     console.log('[DESKTOP] Creating LLM service...');
-    llmService = createLLMService(modelManager);
+    llmService = createLLMService(modelManager, textRegistry);
+
+    console.log('[DESKTOP] Creating image understanding service...');
+    imageUnderstandingService = createImageUnderstandingService({
+      registry: textRegistry,
+      imageInputConverter: convertImageInputWithElectronNativeImage,
+    });
 
     console.log('[DESKTOP] Creating Prompt service...');
-    promptService = createPromptService(modelManager, llmService, templateManager, historyManager);
+    promptService = createPromptService(
+      modelManager,
+      llmService,
+      templateManager,
+      historyManager,
+      imageUnderstandingService,
+    );
+    console.log('[DESKTOP] Creating Image service...');
+    imageService = createImageService(imageModelManager, imageAdapterRegistry, {
+      imageInputConverter: convertImageInputWithElectronNativeImage,
+    });
     
+    console.log('[DESKTOP] Creating Context repository...');
+    contextRepo = createContextRepo(storageProvider);
+
     console.log('[DESKTOP] Creating Data manager...');
-    dataManager = createDataManager(modelManager, templateManager, historyManager, preferenceService);
+    dataManager = createDataManager(modelManager, templateManager, historyManager, preferenceService, contextRepo, imageModelManager);
+
+    console.log('[DESKTOP] Creating Favorite manager...');
+    favoriteManager = new FavoriteManager(storageProvider);
     
     console.log('[Main Process] Core services initialized successfully.');
     
@@ -357,20 +801,72 @@ async function initializeServices() {
   } catch (error) {
     console.error('[Main Process] Failed to initialize core services:', error);
     console.error('[Main Process] Error details:', error.stack);
+    try {
+      let userDataPath = '';
+      try {
+        userDataPath = app.getPath('userData');
+      } catch (_) {}
+      await showStorageStartupErrorDialog({
+        dialog,
+        shell,
+        error,
+        locale: getCurrentUiLocale(),
+        userDataPath,
+        stage: startupStage,
+        walUnsupportedReason: DESKTOP_STORAGE_WAL_UNSUPPORTED_REASON,
+      });
+    } catch (dialogError) {
+      console.error('[Main Process] Failed to display startup error dialog:', dialogError);
+    }
     return false;
   }
 }
 
 // --- IPC Response Helpers ---
+// The renderer waits for this ordered event before releasing its per-stream listeners.
+function endModelStream(sender, streamId, reply) {
+  if (sender.isDestroyed()) return reply;
+  sender.send(`stream-end-${streamId}`);
+  return { ...reply, streamEnded: true };
+}
+
 function createSuccessResponse(data) {
   return { success: true, data };
 }
 
 function createErrorResponse(error) {
   console.error('[Main Process IPC Error]', error);
-  // 对于非 Error 实例，包装一下
-  const errorMessage = error instanceof Error ? error.message : String(error);
-  return { success: false, error: errorMessage };
+  // Always return a structured error payload so renderer can translate via `code + params`.
+  // This is safe even for legacy callers because preload normalizes both string/object.
+  return { success: false, error: normalizeIpcError(error) };
+}
+
+// Structured error payload for renderer-side i18n (code + params).
+function normalizeIpcError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+
+  const payload = { message };
+
+  if (error && typeof error === 'object') {
+    if (typeof error.code === 'string') {
+      payload.code = error.code;
+    }
+
+    if (error.params && typeof error.params === 'object') {
+      try {
+        payload.params = safeSerialize(error.params);
+      } catch (_) {
+        // Best-effort only; omit params if serialization fails.
+      }
+    }
+  }
+
+  return payload;
+}
+
+function createStructuredErrorResponse(error) {
+  // Backward-compat: keep the helper name used by newer handlers.
+  return createErrorResponse(error)
 }
 
 // 创建详细的错误响应，确保100%信息保真
@@ -439,108 +935,293 @@ function createDetailedErrorResponse(error) {
   return { success: false, error: detailedMessage };
 }
 
+function formatFavoriteError(error) {
+  if (!error || typeof error !== 'object') {
+    return { message: String(error || 'Unknown error'), code: 'UNKNOWN_ERROR' };
+  }
+
+  const formatted = {
+    message: error.message || 'Unknown error',
+    code: error.code || 'UNKNOWN_ERROR',
+    name: error.name || 'Error'
+  };
+
+  if (error.details) {
+    formatted.details = error.details;
+  }
+
+  if (error.cause) {
+    formatted.cause = {
+      message: error.cause.message || String(error.cause),
+      code: error.cause.code,
+      name: error.cause.name
+    };
+  }
+
+  return formatted;
+}
+
+function createFavoriteErrorResponse(error) {
+  console.error('[Favorite IPC Error]', error);
+  return { success: false, error: formatFavoriteError(error) };
+}
+
 // --- High-Level IPC Service Handlers ---
+function withModelNetwork(callback, connectionTest = false) {
+  return async (event, ...args) => {
+    if (networkRestarting) return createErrorResponse(new Error('networkSettings.errors.restarting'));
+    return modelNetwork.run(() => callback(event, ...args), {
+      connectionTest,
+      onConnectionTest: result => {
+        if (!event.sender.isDestroyed()) event.sender.send('model-network-test', result);
+      },
+    });
+  };
+}
+
+function getNetworkSettingsState() {
+  return { ...networkSettingsStore.snapshot(), busy: modelNetwork.activeRequests > 0,
+    lastConnection: modelNetwork.lastConnection };
+}
+
 function setupIPC() {
   console.log('[Main Process] Setting up high-level service IPC handlers...');
   setupPreferenceHandlers();
-  
-  // LLM Service handlers
-  ipcMain.handle('llm-testConnection', async (event, provider) => {
+  setupRemoteStorageHandlers(ipcMain, {
+    createSuccessResponse,
+    createErrorResponse,
+  });
+
+  ipcMain.handle('network-settings-get', async () => createSuccessResponse(getNetworkSettingsState()));
+  ipcMain.handle('network-settings-save', async (_event, settings) => {
     try {
-      await llmService.testConnection(provider);
-      return createSuccessResponse(null);
+      await networkSettingsStore.save(settings);
+      return createSuccessResponse(getNetworkSettingsState());
     } catch (error) {
       return createErrorResponse(error);
     }
   });
+  ipcMain.handle('network-settings-restart', async () => {
+    if (modelNetwork.activeRequests > 0 || networkRestarting) {
+      return createErrorResponse(new Error('networkSettings.errors.busy'));
+    }
+    networkRestarting = true;
+    try {
+      await storageProvider.flush();
+      setTimeout(() => { app.relaunch(); app.quit(); }, 100);
+      return createSuccessResponse(null);
+    } catch (error) {
+      networkRestarting = false;
+      return createErrorResponse(error);
+    }
+  });
+  
+  // LLM Service handlers
+  ipcMain.handle('chatgpt-subscription', withModelNetwork(async (event, action, newAccount) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
+      return createErrorResponse(new Error('chatgptSubscription.authorizationFailed'));
+    }
+    try {
+      let result;
+      switch (action) {
+        case 'status': result = await chatgptSubscription.status(); break;
+        case 'connect': result = await chatgptSubscription.connect(newAccount === true); break;
+        case 'cancel': chatgptSubscription.cancel(); break;
+        case 'refresh': result = await chatgptSubscription.refresh(); break;
+        case 'disconnect': result = await chatgptSubscription.disconnect(); break;
+        case 'acknowledge': result = await chatgptSubscription.acknowledge(); break;
+        case 'manageUsage': await shell.openExternal('https://chatgpt.com/settings/usage'); break;
+        default: throw new Error('chatgptSubscription.authorizationFailed');
+      }
+      return createSuccessResponse(result);
+    } catch (error) {
+      const code = /^chatgptSubscription\.[A-Za-z]+$/.test(error?.message) ? error.message : 'chatgptSubscription.authorizationFailed';
+      return createErrorResponse(Object.assign(new Error(code), { code }));
+    }
+  }));
 
-  ipcMain.handle('llm-sendMessage', async (event, messages, provider) => {
+  ipcMain.handle('llm-testConnection', withModelNetwork(async (event, provider, draft) => {
+    try {
+      await llmService.testConnection(provider, draft);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  }, true));
+
+  ipcMain.handle('llm-sendMessage', withModelNetwork(async (event, messages, provider) => {
     try {
       const result = await llmService.sendMessage(messages, provider);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
-  });
+  }));
 
-  ipcMain.handle('llm-sendMessageStructured', async (event, messages, provider) => {
+  ipcMain.handle('llm-sendMessageStructured', withModelNetwork(async (event, messages, provider) => {
     try {
       const result = await llmService.sendMessageStructured(messages, provider);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
+  }));
+
+  ipcMain.handle('llm-sendVideoUnderstanding', withModelNetwork(async (_event, request, modelKey) => {
+    try {
+      return createSuccessResponse(await llmService.sendVideoUnderstanding(request, modelKey));
+    } catch (error) {
+      // A provider may include submitted media in the SDK error object.
+      return { success: false, error: normalizeIpcError(error) };
+    }
+  }));
+
+  ipcMain.handle('local-services-discover', async (_event, ports) => {
+    try {
+      return createSuccessResponse(await discoverDesktopLocalServices(ports));
+    } catch (error) {
+      return createErrorResponse(error);
+    }
   });
 
-  ipcMain.handle('llm-fetchModelList', async (event, provider, customConfig) => {
+  ipcMain.handle('local-services-fetch-models', async (_event, input) => {
+    try {
+      return createSuccessResponse(await fetchDesktopLocalServiceModels(input));
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('llm-fetchModelList', withModelNetwork(async (event, provider, customConfig) => {
     try {
       const result = await llmService.fetchModelList(provider, customConfig);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
-  });
+  }));
+
+  ipcMain.handle('image-understanding-understand', withModelNetwork(async (event, request) => {
+    try {
+      const result = await imageUnderstandingService.understand(safeSerialize(request));
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  }));
 
   // Streaming handler - more complex due to callbacks
-  ipcMain.handle('llm-sendMessageStream', async (event, messages, provider, streamId) => {
+  ipcMain.handle('llm-sendMessageStream', withModelNetwork(async (event, messages, provider, streamId, selection) => {
+    const lease = streamRegistry.begin(event.sender, streamId);
     try {
+      // 使用符合 StreamHandlers 接口的回调名称
       const callbacks = {
-        onContent: (content) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            event.sender.send(`stream-content-${streamId}`, content);
+        signal: lease.signal,
+        onToken: (token) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-content-${streamId}`, token);
           }
         },
-        onThinking: (thinking) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
+        onReasoningToken: (thinking) => {
+          if (!event.sender.isDestroyed()) {
             event.sender.send(`stream-thinking-${streamId}`, thinking);
           }
         },
-        onFinish: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            event.sender.send(`stream-finish-${streamId}`);
+        onComplete: (response) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-finish-${streamId}`, response !== undefined ? safeSerialize(response) : undefined);
           }
         },
         onError: (error) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
+          if (!event.sender.isDestroyed()) {
             event.sender.send(`stream-error-${streamId}`, error.message);
           }
         }
       };
-      
-      await llmService.sendMessageStream(messages, provider, callbacks);
-      return createSuccessResponse(null);
+
+      await llmService.sendMessageStream(messages, provider, callbacks, selection);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
     } catch (error) {
-      return createErrorResponse(error);
-    }
-  });
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
+    } finally { lease.release(); }
+  }));
+
+  // Streaming handler with tools - supports tool-call events
+  ipcMain.handle('llm-sendMessageStreamWithTools', withModelNetwork(async (event, messages, provider, tools, streamId) => {
+    const lease = streamRegistry.begin(event.sender, streamId);
+    try {
+      const callbacks = {
+        signal: lease.signal,
+        onToken: (token) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-content-${streamId}`, token);
+          }
+        },
+        onReasoningToken: (thinking) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-thinking-${streamId}`, thinking);
+          }
+        },
+        onToolCall: (toolCall) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-tool-call-${streamId}`, toolCall);
+          }
+        },
+        onComplete: (response) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-finish-${streamId}`, response !== undefined ? safeSerialize(response) : undefined);
+          }
+        },
+        onError: (error) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send(`stream-error-${streamId}`, error.message);
+          }
+        }
+      };
+
+      await llmService.sendMessageStreamWithTools(messages, provider, tools, callbacks);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
+    } catch (error) {
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
+    } finally { lease.release(); }
+  }));
 
   // Prompt Service handlers
-  ipcMain.handle('prompt-optimizePrompt', async (event, request) => {
+  ipcMain.handle('prompt-optimizePrompt', withModelNetwork(async (event, request) => {
     try {
       const result = await promptService.optimizePrompt(request);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
-  });
+  }));
 
-  ipcMain.handle('prompt-iteratePrompt', async (event, originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId) => {
+  ipcMain.handle('prompt-optimizeMessage', withModelNetwork(async (event, request) => {
     try {
-      const result = await promptService.iteratePrompt(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId);
+      const result = await promptService.optimizeMessage(request);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
-  });
+  }));
 
-  ipcMain.handle('prompt-testPrompt', async (event, systemPrompt, userPrompt, modelKey) => {
+  ipcMain.handle('prompt-iteratePrompt', withModelNetwork(async (event, originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, contextData) => {
     try {
-      const result = await promptService.testPrompt(systemPrompt, userPrompt, modelKey);
+      const result = await promptService.iteratePrompt(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, contextData);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
     }
-  });
+  }));
+
+  ipcMain.handle('prompt-testPrompt', withModelNetwork(async (event, systemPrompt, userPrompt, modelKey, inputImages) => {
+    try {
+      const result = await promptService.testPrompt(systemPrompt, userPrompt, modelKey, inputImages);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  }));
 
   ipcMain.handle('prompt-getHistory', async () => {
     try {
@@ -560,62 +1241,103 @@ function setupIPC() {
     }
   });
 
+  ipcMain.handle('stream-cancel', (event, streamId) => streamRegistry.cancel(event.sender, streamId));
+
   // Helper for creating stream handlers that send data to the renderer process
-  const createIpcStreamHandlers = (window, streamId) => ({
+  const createIpcStreamHandlers = (sender, streamId) => {
+    const lease = streamRegistry.begin(sender, streamId);
+    return {
+    signal: lease.signal,
     onToken: (token) => {
-      if (window && !window.isDestroyed()) {
-        window.webContents.send(`stream-token-${streamId}`, token);
+      lease.signal.throwIfAborted();
+      if (!sender.isDestroyed()) {
+        sender.send(`stream-token-${streamId}`, token);
       }
     },
     onReasoningToken: (token) => {
-      if (window && !window.isDestroyed()) {
-        window.webContents.send(`stream-reasoning-token-${streamId}`, token);
+      lease.signal.throwIfAborted();
+      if (!sender.isDestroyed()) {
+        sender.send(`stream-reasoning-token-${streamId}`, token);
       }
     },
-    onComplete: () => {
-      if (window && !window.isDestroyed()) {
-        window.webContents.send(`stream-finish-${streamId}`);
+    onToolCall: (toolCall) => {
+      // 工具调用事件单独通道
+      lease.signal.throwIfAborted();
+      if (!sender.isDestroyed()) {
+        sender.send(`stream-tool-call-${streamId}`, toolCall);
+      }
+    },
+    onComplete: (response) => {
+      lease.release();
+      lease.signal.throwIfAborted();
+      if (!sender.isDestroyed()) {
+        sender.send(`stream-finish-${streamId}`, response !== undefined ? safeSerialize(response) : undefined);
       }
     },
     onError: (error) => {
-      if (window && !window.isDestroyed()) {
-        window.webContents.send(`stream-error-${streamId}`, error.message);
+      lease.release();
+      if (!sender.isDestroyed()) {
+        sender.send(`stream-error-${streamId}`, error.message);
       }
     },
-  });
+  };
+  };
 
-  ipcMain.handle('prompt-optimizePromptStream', async (event, request, streamId) => {
-    const streamHandlers = createIpcStreamHandlers(mainWindow, streamId);
+  ipcMain.handle('prompt-optimizePromptStream', withModelNetwork(async (event, request, streamId) => {
+    const streamHandlers = createIpcStreamHandlers(event.sender, streamId);
     try {
       await promptService.optimizePromptStream(request, streamHandlers);
-      return createSuccessResponse(null);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
     } catch (error) {
       streamHandlers.onError(error);
-      return createErrorResponse(error);
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
     }
-  });
+  }));
 
-  ipcMain.handle('prompt-iteratePromptStream', async (event, originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, streamId) => {
-    const streamHandlers = createIpcStreamHandlers(mainWindow, streamId);
+  ipcMain.handle('prompt-optimizeMessageStream', withModelNetwork(async (event, request, streamId) => {
+    const streamHandlers = createIpcStreamHandlers(event.sender, streamId);
     try {
-      await promptService.iteratePromptStream(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, streamHandlers, templateId);
-      return createSuccessResponse(null);
+      await promptService.optimizeMessageStream(request, streamHandlers);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
     } catch (error) {
       streamHandlers.onError(error);
-      return createErrorResponse(error);
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
     }
-  });
+  }));
 
-  ipcMain.handle('prompt-testPromptStream', async (event, systemPrompt, userPrompt, modelKey, streamId) => {
-    const streamHandlers = createIpcStreamHandlers(mainWindow, streamId);
+  ipcMain.handle('prompt-iteratePromptStream', withModelNetwork(async (event, originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, streamId, contextData) => {
+    const streamHandlers = createIpcStreamHandlers(event.sender, streamId);
     try {
-      await promptService.testPromptStream(systemPrompt, userPrompt, modelKey, streamHandlers);
-      return createSuccessResponse(null);
+      await promptService.iteratePromptStream(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, streamHandlers, templateId, contextData);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
     } catch (error) {
       streamHandlers.onError(error);
-      return createErrorResponse(error);
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
     }
-  });
+  }));
+
+  ipcMain.handle('prompt-testPromptStream', withModelNetwork(async (event, systemPrompt, userPrompt, modelKey, streamId, inputImages) => {
+    const streamHandlers = createIpcStreamHandlers(event.sender, streamId);
+    try {
+      await promptService.testPromptStream(systemPrompt, userPrompt, modelKey, streamHandlers, inputImages);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
+    } catch (error) {
+      streamHandlers.onError(error);
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
+    }
+  }));
+
+  // 自定义会话测试（支持工具、变量、对话消息）
+  ipcMain.handle('prompt-testCustomConversationStream', withModelNetwork(async (event, request, streamId) => {
+    const streamHandlers = createIpcStreamHandlers(event.sender, streamId);
+    try {
+      await promptService.testCustomConversationStream(request, streamHandlers);
+      return endModelStream(event.sender, streamId, createSuccessResponse(null));
+    } catch (error) {
+      streamHandlers.onError(error);
+      return endModelStream(event.sender, streamId, createErrorResponse(error));
+    }
+  }));
 
   // Model Manager handlers
   ipcMain.handle('model-getModels', async (event) => {
@@ -706,6 +1428,257 @@ function setupIPC() {
     }
   });
 
+  // ===== Image Model handlers (Config-centric) =====
+  ipcMain.handle('image-model-ensureInitialized', async () => {
+    try { await imageModelManager.ensureInitialized(); return createSuccessResponse(null) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-isInitialized', async () => {
+    try { const r = await imageModelManager.isInitialized(); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-getAllConfigs', async () => {
+    try { const r = await imageModelManager.getAllConfigs(); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-getConfig', async (e, id) => {
+    try { const r = await imageModelManager.getConfig(id); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-addConfig', async (e, config) => {
+    try { const safeCfg = safeSerialize(config); await imageModelManager.addConfig(safeCfg); return createSuccessResponse(null) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-updateConfig', async (e, id, updates) => {
+    try { const safe = safeSerialize(updates); await imageModelManager.updateConfig(id, safe); return createSuccessResponse(null) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-deleteConfig', async (e, id) => {
+    try { await imageModelManager.deleteConfig(id); return createSuccessResponse(null) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-getEnabledConfigs', async () => {
+    try { const r = await imageModelManager.getEnabledConfigs(); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-exportData', async () => {
+    try { const r = await imageModelManager.exportData(); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-importData', async (e, data) => {
+    try { const safe = safeSerialize(data); await imageModelManager.importData(safe); return createSuccessResponse(null) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-getDataType', async () => {
+    try { const r = await imageModelManager.getDataType(); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+  ipcMain.handle('image-model-validateData', async (e, data) => {
+    try { const safe = safeSerialize(data); const r = await imageModelManager.validateData(safe); return createSuccessResponse(r) }
+    catch (error) { return createErrorResponse(error) }
+  })
+
+  const videoService = createVideoService(preferenceService);
+  for (const method of ['model', 'listModels', 'getConfig', 'saveConfig', 'setEnabled', 'removeConfig', 'testConnection', 'create', 'query', 'cancel']) {
+    const handle = async (_event, ...args) => {
+      try {
+        return createSuccessResponse(await videoService[method](...args));
+      } catch (error) {
+        return createStructuredErrorResponse(error);
+      }
+    };
+    const usesNetwork = ['testConnection', 'create', 'query', 'cancel'].includes(method);
+    ipcMain.handle('video-' + method, usesNetwork ? withModelNetwork(handle, method === 'testConnection') : handle);
+  }
+  ipcMain.handle('video-downloadResult', (event, url) => {
+    try {
+      if (!mainWindow || event.sender !== mainWindow.webContents || !event.senderFrame ||
+          event.senderFrame !== event.sender.mainFrame || typeof url !== 'string') throw new Error();
+      const destination = new URL(url);
+      if (destination.protocol !== 'https:' || destination.username || destination.password) throw new Error();
+      event.sender.downloadURL(url);
+      return createSuccessResponse(null);
+    } catch {
+      return createErrorResponse(new Error('Could not start video download'));
+    }
+  });
+  const isPrivateReferenceHost = (hostname) => {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.endsWith('.local')) return true;
+    if (/^(?:127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host)) return true;
+    if (/^(?:fc|fd|fe80:)/i.test(host)) return true;
+    return false;
+  };
+  const parseAllowedRemoteVideoUrl = (rawUrl) => {
+    const parsed = new URL(rawUrl);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
+      throw new Error('video.reverse.invalidUrl');
+    }
+    if (isPrivateReferenceHost(parsed.hostname)) {
+      throw new Error('video.reverse.urlFetchFailed');
+    }
+    return parsed;
+  };
+  ipcMain.handle('video-fetchReference', withModelNetwork(async (event, url) => {
+    const MAX_REMOTE_VIDEO_BYTES = 100 * 1024 * 1024;
+    try {
+      if (!mainWindow || event.sender !== mainWindow.webContents || !event.senderFrame ||
+          event.senderFrame !== event.sender.mainFrame || typeof url !== 'string') {
+        throw new Error('video.reverse.urlFetchFailed');
+      }
+      const destination = parseAllowedRemoteVideoUrl(url);
+      const response = await fetch(destination.toString(), {
+        signal: AbortSignal.timeout(45_000),
+        redirect: 'follow',
+      });
+      if (response.url) parseAllowedRemoteVideoUrl(response.url);
+      if (!response.ok) throw new Error('video.reverse.urlFetchFailed');
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) throw new Error('video.reverse.urlNotVideo');
+      const declaredLength = Number(response.headers.get('content-length') || 0);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_REMOTE_VIDEO_BYTES) {
+        throw new Error('video.reverse.urlTooLarge');
+      }
+      const chunks = [];
+      let totalBytes = 0;
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_REMOTE_VIDEO_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error('video.reverse.urlTooLarge');
+            }
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        totalBytes = buffer.byteLength;
+        if (totalBytes > MAX_REMOTE_VIDEO_BYTES) throw new Error('video.reverse.urlTooLarge');
+        if (totalBytes > 0) chunks.push(buffer);
+      }
+      if (totalBytes === 0) throw new Error('video.reverse.urlFetchFailed');
+      const mimeType = contentType.split(';')[0].trim() || 'video/mp4';
+      return createSuccessResponse({ bytes: new Uint8Array(Buffer.concat(chunks, totalBytes)), mimeType });
+    } catch (error) {
+      return createErrorResponse(error instanceof Error ? error : new Error('video.reverse.urlFetchFailed'));
+    }
+  }));
+
+  // ===== Image Service handlers =====
+  ipcMain.handle('image-generate', withModelNetwork(async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.generate(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }));
+
+  // 显式模式：避免根据 inputImage 是否存在隐式推断
+  ipcMain.handle('image-generateText2Image', withModelNetwork(async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.generateText2Image(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }));
+
+  ipcMain.handle('image-generateImage2Image', withModelNetwork(async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.generateImage2Image(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }));
+
+  ipcMain.handle('image-generateMultiImage', withModelNetwork(async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.generateMultiImage(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }));
+
+  ipcMain.handle('image-validateRequest', async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.validateRequest(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  })
+
+  ipcMain.handle('image-validateText2ImageRequest', async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.validateText2ImageRequest(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  })
+
+  ipcMain.handle('image-validateImage2ImageRequest', async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.validateImage2ImageRequest(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  })
+
+  ipcMain.handle('image-validateMultiImageRequest', async (e, request) => {
+    try {
+      const safeReq = safeSerialize(request)
+      const res = await imageService.validateMultiImageRequest(safeReq)
+      return createSuccessResponse(res)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  })
+
+  // 新增：连接测试（在主进程执行，避免渲染端网络请求）
+  ipcMain.handle('image-testConnection', withModelNetwork(async (e, config) => {
+    try {
+      const safeCfg = safeSerialize(config)
+      // Reuse ImageService.testConnection to keep behavior consistent with Web:
+      // - merges param overrides
+      // - enforces base64-only input for image2image tests
+      const result = await imageService.testConnection(safeCfg)
+      return createSuccessResponse(result)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }, true));
+
+  // 新增：动态模型拉取（在主进程执行）
+  ipcMain.handle('image-getDynamicModels', withModelNetwork(async (e, providerId, connectionConfig) => {
+    try {
+      const safeConn = safeSerialize(connectionConfig)
+      const models = await imageAdapterRegistry.getDynamicModels(providerId, safeConn)
+      return createSuccessResponse(models)
+    } catch (error) {
+      return createStructuredErrorResponse(error)
+    }
+  }));
+
   ipcMain.handle('model-importData', async (event, data) => {
     try {
       // 清理Vue响应式对象，防止IPC序列化错误
@@ -719,7 +1692,7 @@ function setupIPC() {
 
   ipcMain.handle('model-getDataType', async (event) => {
     try {
-      const result = modelManager.getDataType();
+      const result = await modelManager.getDataType();
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -841,7 +1814,7 @@ function setupIPC() {
 
   ipcMain.handle('template-getDataType', async (event) => {
     try {
-      const result = templateManager.getDataType();
+      const result = await templateManager.getDataType();
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -852,7 +1825,7 @@ function setupIPC() {
     try {
       // 清理Vue响应式对象，防止IPC序列化错误
       const safeData = safeSerialize(data);
-      const result = templateManager.validateData(safeData);
+      const result = await templateManager.validateData(safeData);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -889,7 +1862,7 @@ function setupIPC() {
 
   ipcMain.handle('template-getSupportedLanguages', async (event, template) => {
     try {
-      const result = templateManager.getSupportedLanguages(template);
+      const result = await templateManager.getSupportedLanguages(template);
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -1017,7 +1990,7 @@ function setupIPC() {
 
   ipcMain.handle('history-getDataType', async (event) => {
     try {
-      const result = historyManager.getDataType();
+      const result = await historyManager.getDataType();
       return createSuccessResponse(result);
     } catch (error) {
       return createErrorResponse(error);
@@ -1035,6 +2008,407 @@ function setupIPC() {
     }
   });
 
+  // Context Repository handlers
+  ipcMain.handle('context-list', async (event) => {
+    try {
+      const result = await contextRepo.list();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-getCurrentId', async (event) => {
+    try {
+      const result = await contextRepo.getCurrentId();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-setCurrentId', async (event, id) => {
+    try {
+      await contextRepo.setCurrentId(id);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-get', async (event, id) => {
+    try {
+      const result = await contextRepo.get(id);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-create', async (event, meta) => {
+    try {
+      const safeMeta = meta ? safeSerialize(meta) : undefined;
+      const result = await contextRepo.create(safeMeta);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-duplicate', async (event, id, options) => {
+    try {
+      const safeOptions = options ? safeSerialize(options) : undefined;
+      const result = await contextRepo.duplicate(id, safeOptions);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-rename', async (event, id, title) => {
+    try {
+      await contextRepo.rename(id, title);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-save', async (event, ctx) => {
+    try {
+      const safeCtx = safeSerialize(ctx);
+      await contextRepo.save(safeCtx);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-update', async (event, id, patch) => {
+    try {
+      const safePatch = safeSerialize(patch);
+      await contextRepo.update(id, safePatch);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-remove', async (event, id) => {
+    try {
+      await contextRepo.remove(id);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-exportAll', async (event) => {
+    try {
+      const result = await contextRepo.exportAll();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-importAll', async (event, bundle, mode) => {
+    try {
+      const safeBundle = safeSerialize(bundle);
+      const result = await contextRepo.importAll(safeBundle, mode);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-exportData', async (event) => {
+    try {
+      const result = await contextRepo.exportData();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-importData', async (event, data) => {
+    try {
+      const safeData = safeSerialize(data);
+      await contextRepo.importData(safeData);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-getDataType', async (event) => {
+    try {
+      const result = await contextRepo.getDataType();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('context-validateData', async (event, data) => {
+    try {
+      const safeData = safeSerialize(data);
+      const result = await contextRepo.validateData(safeData);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  // Favorite Manager handlers
+  ipcMain.handle('favorite-addFavorite', async (event, favorite) => {
+    try {
+      const safeFavorite = safeSerialize(favorite);
+      const result = await favoriteManager.addFavorite(safeFavorite);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getFavorites', async (event, options) => {
+    try {
+      const safeOptions = safeSerialize(options);
+      const result = await favoriteManager.getFavorites(safeOptions || undefined);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getFavorite', async (event, id) => {
+    try {
+      const result = await favoriteManager.getFavorite(id);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-updateFavorite', async (event, id, updates) => {
+    try {
+      const safeUpdates = safeSerialize(updates);
+      await favoriteManager.updateFavorite(id, safeUpdates);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-setFavoritePromptAssetCurrentVersion', async (event, id, versionId) => {
+    try {
+      await favoriteManager.setFavoritePromptAssetCurrentVersion(id, versionId);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-deleteFavoritePromptAssetVersion', async (event, id, versionId) => {
+    try {
+      await favoriteManager.deleteFavoritePromptAssetVersion(id, versionId);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-deleteFavorite', async (event, id) => {
+    try {
+      await favoriteManager.deleteFavorite(id);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-deleteFavorites', async (event, ids) => {
+    try {
+      const safeIds = safeSerialize(ids);
+      await favoriteManager.deleteFavorites(safeIds);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-incrementUseCount', async (event, id) => {
+    try {
+      await favoriteManager.incrementUseCount(id);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getCategories', async () => {
+    try {
+      const result = await favoriteManager.getCategories();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-addCategory', async (event, category) => {
+    try {
+      const safeCategory = safeSerialize(category);
+      const result = await favoriteManager.addCategory(safeCategory);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-updateCategory', async (event, id, updates) => {
+    try {
+      const safeUpdates = safeSerialize(updates);
+      await favoriteManager.updateCategory(id, safeUpdates);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-deleteCategory', async (event, id) => {
+    try {
+      const result = await favoriteManager.deleteCategory(id);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getStats', async () => {
+    try {
+      const result = await favoriteManager.getStats();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-searchFavorites', async (event, keyword, options) => {
+    try {
+      const safeOptions = safeSerialize(options);
+      const result = await favoriteManager.searchFavorites(keyword, safeOptions || undefined);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-exportFavorites', async (event, ids) => {
+    try {
+      const safeIds = safeSerialize(ids);
+      const result = await favoriteManager.exportFavorites(safeIds || undefined);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-importFavorites', async (event, data, options) => {
+    try {
+      const safeData = typeof data === 'string' ? data : safeSerialize(data);
+      const safeOptions = safeSerialize(options);
+      const result = await favoriteManager.importFavorites(safeData, safeOptions || undefined);
+      await storageProvider.flush();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-validateImportData', async (event, data, options) => {
+    try {
+      await favoriteManager.validateImportData(data, safeSerialize(options) || undefined);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getAllTags', async () => {
+    try {
+      const result = await favoriteManager.getAllTags();
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-addTag', async (event, tag) => {
+    try {
+      await favoriteManager.addTag(tag);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-renameTag', async (event, oldTag, newTag) => {
+    try {
+      const result = await favoriteManager.renameTag(oldTag, newTag);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-mergeTags', async (event, sourceTags, targetTag) => {
+    try {
+      const safeSourceTags = safeSerialize(sourceTags);
+      const result = await favoriteManager.mergeTags(safeSourceTags, targetTag);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-deleteTag', async (event, tag) => {
+    try {
+      const result = await favoriteManager.deleteTag(tag);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-reorderCategories', async (event, categoryIds) => {
+    try {
+      const safeCategoryIds = safeSerialize(categoryIds);
+      await favoriteManager.reorderCategories(safeCategoryIds);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-getCategoryUsage', async (event, categoryId) => {
+    try {
+      const result = await favoriteManager.getCategoryUsage(categoryId);
+      return createSuccessResponse(result);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('favorite-ensureDefaultCategories', async (event, defaultCategories) => {
+    try {
+      const safeCategories = safeSerialize(defaultCategories);
+      await favoriteManager.ensureDefaultCategories(safeCategories);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createFavoriteErrorResponse(error);
+    }
+  });
+
   // Data Manager handlers
   ipcMain.handle('data-exportAllData', async (event) => {
     try {
@@ -1048,7 +2422,64 @@ function setupIPC() {
   ipcMain.handle('data-importAllData', async (event, dataString) => {
     try {
       await dataManager.importAllData(dataString);
+      await storageProvider.flush();
       return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('data-validateImportData', async (event, dataString) => {
+    try {
+      await dataManager.validateImportData(dataString);
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  // Desktop: storage helpers for Data Manager UI
+  ipcMain.handle('data-getStorageInfo', async () => {
+    try {
+      const userDataPath = app.getPath('userData');
+      const mainFilePath = path.join(userDataPath, DESKTOP_DATABASE_FILENAME);
+      const legacyFilePath = path.join(userDataPath, 'prompt-optimizer-data.json');
+      const backupFilePath = path.join(userDataPath, 'prompt-optimizer-data.json.backup');
+
+      const statSafe = async (p) => {
+        try {
+          const s = await require('fs').promises.stat(p);
+          return typeof s?.size === 'number' ? s.size : 0;
+        } catch {
+          return 0;
+        }
+      };
+
+      const mainSizeBytes = await statSafe(mainFilePath) +
+        await statSafe(`${mainFilePath}-wal`) + await statSafe(`${mainFilePath}-shm`);
+      const backupSizeBytes = await statSafe(backupFilePath);
+      const legacySizeBytes = await statSafe(legacyFilePath);
+
+      return createSuccessResponse({
+        userDataPath,
+        mainFilePath,
+        mainSizeBytes,
+        backupFilePath,
+        backupSizeBytes,
+        legacyFilePath,
+        legacySizeBytes,
+        totalBytes: mainSizeBytes + backupSizeBytes + legacySizeBytes,
+      });
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  ipcMain.handle('data-openStorageDirectory', async () => {
+    try {
+      const userDataPath = app.getPath('userData');
+      await shell.openPath(userDataPath);
+      return createSuccessResponse(true);
     } catch (error) {
       return createErrorResponse(error);
     }
@@ -1059,19 +2490,29 @@ function setupIPC() {
   // 环境配置同步 - 主进程作为唯一配置源
   ipcMain.handle('config-getEnvironmentVariables', async (event) => {
     try {
-      const envVars = {
-        VITE_OPENAI_API_KEY: process.env.VITE_OPENAI_API_KEY || '',
-        VITE_GEMINI_API_KEY: process.env.VITE_GEMINI_API_KEY || '',
-        VITE_DEEPSEEK_API_KEY: process.env.VITE_DEEPSEEK_API_KEY || '',
-        VITE_SILICONFLOW_API_KEY: process.env.VITE_SILICONFLOW_API_KEY || '',
-        VITE_ZHIPU_API_KEY: process.env.VITE_ZHIPU_API_KEY || '',
-        VITE_CUSTOM_API_KEY: process.env.VITE_CUSTOM_API_KEY || '',
-        VITE_CUSTOM_API_BASE_URL: process.env.VITE_CUSTOM_API_BASE_URL || '',
-        VITE_CUSTOM_API_MODEL: process.env.VITE_CUSTOM_API_MODEL || ''
-      };
-      
+      const entry = process.env.NODE_ENV === 'development' ? desktopDevUrl : pathToFileURL(webDistPath).href;
+      const frame = event.senderFrame;
+      if (event.sender !== mainWindow?.webContents || !frame || frame !== event.sender.mainFrame
+          || frame.url.split(/[?#]/, 1)[0] !== entry) {
+        throw new Error('Runtime configuration requires the desktop app window');
+      }
+      // 自动透传所有 VITE_* 变量并附加无前缀副本
+      const viteEnv = Object.fromEntries(
+        Object.entries(process.env)
+          .filter(([k, v]) => k.startsWith('VITE_') && v !== undefined)
+          .map(([k, v]) => [k, String(v)])
+      );
+
+      const noPrefixEnv = Object.fromEntries(
+        Object.entries(viteEnv).map(([k, v]) => [k.replace(/^VITE_/, ''), v])
+      );
+
+      const allEnvVars = { ...viteEnv, ...noPrefixEnv };
+
       console.log('[Main Process] Environment variables requested by UI process');
-      return createSuccessResponse(envVars);
+      console.log(`[Main Process] Returning ${Object.keys(viteEnv).length} VITE_* variables (with no-prefix duplicates)`);
+
+      return createSuccessResponse(allEnvVars);
     } catch (error) {
       return createErrorResponse(error);
     }
@@ -1105,6 +2546,37 @@ function setupIPC() {
     }
   });
 
+  // UI locale sync (renderer -> main)
+  // Used to localize Electron-only UI like context menus.
+  ipcMain.handle('app-set-locale', (_event, locale) => {
+    try {
+      uiLocale = normalizeUiLocale(locale) || 'en-US';
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
+  // UI theme sync (renderer -> main)
+  // Keeps nativeTheme, window backgroundColor, and titleBarOverlay symbols aligned with app theme.
+  ipcMain.handle('app-set-theme', (_event, payload) => {
+    try {
+      currentWindowThemeSync = resolveThemeSyncPayload(
+        payload,
+        Boolean(nativeTheme?.shouldUseDarkColors),
+      );
+      applyWindowChromeTheme({
+        win: mainWindow,
+        nativeTheme,
+        platform: process.platform,
+        themeSync: currentWindowThemeSync,
+      });
+      return createSuccessResponse(null);
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
   // 日志相关处理器
   ipcMain.handle('logs-get-paths', () => {
     try {
@@ -1132,25 +2604,39 @@ function setupIPC() {
 }
 
 // This method is called when Electron has finished initialization.
+const willQuitStorageCloser = createWillQuitStorageCloser({
+  app,
+  getStorage: () => storageProvider,
+  onError: error => console.error('[DESKTOP] Failed to close storage:', error),
+});
+
 app.whenReady().then(async () => {
   const servicesInitialized = await initializeServices();
-  if (servicesInitialized) {
-    // 必须先设置IPC监听器，再创建窗口
-    // 以防止窗口中的代码在监听器准备好之前就发送IPC消息
-    setupIPC();
-    createWindow();
-  } else {
+  if (!servicesInitialized) {
     console.error('[Main Process] Failed to start application due to service initialization failure.');
-    // Optionally, show a dialog to the user
-    // dialog.showErrorBox('Application Error', 'Could not initialize critical services.');
-    app.quit();
+    willQuitStorageCloser.markClosed();
+    if (storageProvider && typeof storageProvider.close === 'function') {
+      try {
+        await storageProvider.close();
+      } catch (closeError) {
+        console.error('[DESKTOP] Failed to close storage after startup failure:', closeError);
+      }
+    }
+    app.exit(1);
+    return;
   }
+
+  // 必须先设置IPC监听器，再创建窗口
+  // 以防止窗口中的代码在监听器准备好之前就发送IPC消息
+  setupIPC();
+  require('./config/desktop-resources').installDesktopResources(ipcMain, storageProvider);
+  await createWindow();
 
   app.on('activate', function () {
     // On macOS it's common to re-create a window in the app when the
     // dock icon is clicked and there are no other windows open.
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      void createWindow();
     }
   });
 });
@@ -1168,52 +2654,8 @@ process.on('SIGTERM', () => {
 
 // 全局异常处理已在 console-logger 中设置
 
-// 应用退出前保存数据
-app.on('before-quit', async (event) => {
-  // 如果是更新安装退出，直接退出，不保存数据
-  if (isUpdaterQuitting) {
-    console.log('[DESKTOP] Updater quit detected, allowing immediate quit');
-    return;
-  }
-
-  if (!isQuitting && storageProvider && typeof storageProvider.flush === 'function') {
-    event.preventDefault(); // 阻止立即退出
-    isQuitting = true; // 设置退出标志
-
-    // 启动应急退出机制
-    setupEmergencyExit();
-
-    // 设置强制退出定时器，确保应用不会卡住
-    const forceAppQuitTimer = setTimeout(() => {
-      console.warn('[DESKTOP] Force quitting app due to timeout');
-      process.exit(0); // 强制退出进程
-    }, MAX_SAVE_TIME);
-
-    try {
-      console.log('[DESKTOP] Saving data before quit...');
-      await Promise.race([
-        storageProvider.flush(),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Save timeout')), MAX_SAVE_TIME - 1000)
-        )
-      ]);
-      console.log('[DESKTOP] Data saved successfully');
-    } catch (error) {
-      console.error('[DESKTOP] Failed to save data before quit:', error);
-    } finally {
-      clearTimeout(forceAppQuitTimer);
-      if (emergencyExitTimer) {
-        clearTimeout(emergencyExitTimer);
-        emergencyExitTimer = null;
-      }
-      // 使用setImmediate确保在下一个事件循环中退出
-      setImmediate(() => {
-        isQuitting = false; // 重置标志以允许正常退出
-        app.quit(); // 手动退出
-      });
-    }
-  }
-});
+app.on('before-quit', shutdown.onQuit);
+app.on('will-quit', () => { chatgptSubscription?.cancel(); chatgptSubscription?.invalidate(); });
 
 // Quit when all windows are closed, except on macOS.
 app.on('window-all-closed', function () {
@@ -1221,6 +2663,9 @@ app.on('window-all-closed', function () {
     app.quit();
   }
 });
+
+// Also runs for updater quits and macOS quits after the last window was closed.
+app.on('will-quit', willQuitStorageCloser.onWillQuit);
 
 // 忽略版本管理辅助函数（全局作用域）
 const getIgnoredVersions = async () => {
@@ -1267,21 +2712,21 @@ async function setupUpdateHandlers() {
   autoUpdater.allowPrerelease = DEFAULT_CONFIG.allowPrerelease;
   autoUpdater.allowDowngrade = false; // 默认不允许降级，只在渠道切换时临时启用
 
-  // 环境变量动态配置支持（仅支持公开仓库）
-  const defaultRepo = 'linshenkx/prompt-optimizer';
-  let currentRepo = null;
-
-  // 检测环境变量中的仓库信息
-  if (process.env.GITHUB_REPOSITORY) {
-    currentRepo = process.env.GITHUB_REPOSITORY;
-  } else if (process.env.DEV_REPO_OWNER && process.env.DEV_REPO_NAME) {
-    currentRepo = `${process.env.DEV_REPO_OWNER}/${process.env.DEV_REPO_NAME}`;
-  }
+  // Resolve the repository once so the feed, delivery policy, and Release URLs
+  // cannot diverge when development repository overrides are enabled.
+  const {
+    packagedRepositoryInfo,
+    repositoryInfo: resolvedRepositoryInfo,
+    packagedRepositorySlug: defaultRepo,
+    repositorySlug: currentRepo,
+    shouldOverrideFeed,
+  } = resolveUpdateRepositoryConfig();
+  let repositoryInfo = resolvedRepositoryInfo;
 
   // 如果环境变量中的仓库与默认仓库不同，使用setFeedURL动态配置
-  if (currentRepo && currentRepo !== defaultRepo) {
+  if (shouldOverrideFeed) {
     try {
-      const [owner, repo] = currentRepo.split('/');
+      const { owner, repo } = repositoryInfo;
 
       const feedConfig = {
         provider: 'github',
@@ -1301,10 +2746,15 @@ async function setupUpdateHandlers() {
     } catch (configError) {
       console.error('[Updater] Failed to configure custom repository:', configError);
       console.log('[Updater] Falling back to default configuration');
+      repositoryInfo = packagedRepositoryInfo;
     }
   } else {
-    console.log('[Updater] Using default repository configuration:', defaultRepo);
+    console.log('[Updater] Using default repository configuration:', defaultRepo || 'unknown');
   }
+
+  // Main-process source of truth for how this effective repository can deliver updates.
+  // macOS remains check-only until release artifacts are Developer ID signed.
+  const updateDelivery = getUpdateDeliveryPolicy({ repositoryInfo });
 
   // 开发模式下的更新检查配置
   if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
@@ -1359,7 +2809,7 @@ async function setupUpdateHandlers() {
       // 构建安全的GitHub Release页面链接
       let releaseUrl;
       try {
-        releaseUrl = buildReleaseUrl(info.version);
+        releaseUrl = buildReleaseUrl(info.version, repositoryInfo);
       } catch (urlError) {
         console.error('[Updater] Failed to build release URL:', urlError);
         // 使用fallback URL或跳过URL
@@ -1399,6 +2849,9 @@ async function setupUpdateHandlers() {
 
   autoUpdater.on('error', (error) => {
     console.error('[Updater] Update error:', error);
+    if (isUpdaterQuitting) {
+      isUpdaterQuitting = false;
+    }
 
     // 如果是 403 错误，提供基本的调试信息
     if (error.code === 'HTTP_ERROR_403' || (error.message && error.message.includes('403'))) {
@@ -1419,10 +2872,8 @@ async function setupUpdateHandlers() {
       console.log('[Updater Debug] =====================================');
     }
 
-    // 重置所有状态锁，允许用户重试
-    isCheckingForUpdate = false;
-    isDownloadingUpdate = false;
-    isInstallingUpdate = false;
+    // Operation handlers and download callbacks own their respective locks.
+    // A global updater error must not unlock an unrelated in-flight operation.
 
     // 创建详细的错误信息
     const detailedErrorResponse = createDetailedErrorResponse(error);
@@ -1546,7 +2997,7 @@ async function setupUpdateHandlers() {
 
         // 构建发布页面URL
         try {
-          responseData.remoteReleaseUrl = buildReleaseUrl(updateInfo.version);
+          responseData.remoteReleaseUrl = buildReleaseUrl(updateInfo.version, repositoryInfo);
         } catch (urlError) {
           console.warn('[Updater] Failed to build release URL:', urlError);
         }
@@ -1594,11 +3045,16 @@ async function setupUpdateHandlers() {
   // 统一检查所有版本（解决并发冲突问题）
   ipcMain.handle(IPC_EVENTS.UPDATE_CHECK_ALL_VERSIONS, async () => {
     console.log('[Updater] Starting unified version check for all versions');
+    const currentVersion = require('./package.json').version;
     
     // 检查是否已有更新检查在进行中
     if (isCheckingForUpdate) {
       console.log('[Updater] Update check already in progress, ignoring request');
       return createSuccessResponse({
+        currentVersion,
+        updateDelivery,
+        stable: null,
+        prerelease: null,
         message: 'Update check already in progress',
         inProgress: true
       });
@@ -1608,10 +3064,9 @@ async function setupUpdateHandlers() {
     isCheckingForUpdate = true;
 
     try {
-      // 获取当前版本
-      const currentVersion = require('./package.json').version;
       const results = {
         currentVersion,
+        updateDelivery,
         stable: null,
         prerelease: null
       };
@@ -1662,7 +3117,7 @@ async function setupUpdateHandlers() {
 
         // 构建发布页面URL
         try {
-          remoteReleaseUrl = buildReleaseUrl(updateInfo.version);
+          remoteReleaseUrl = buildReleaseUrl(updateInfo.version, repositoryInfo);
         } catch (urlError) {
           console.warn(`[Updater] Failed to build ${versionType} release URL:`, urlError);
         }
@@ -1755,8 +3210,34 @@ async function setupUpdateHandlers() {
     }
   });
 
+  // Open only a main-process constructed URL for an updater release page.
+  ipcMain.handle(IPC_EVENTS.UPDATE_OPEN_RELEASE_PAGE, async (event, version) => {
+    try {
+      const releaseUrl = version
+        ? buildReleaseUrl(version, repositoryInfo)
+        : updateDelivery.fallbackReleaseUrl;
+
+      if (!releaseUrl) {
+        const error = new Error('Release page URL is unavailable');
+        error.code = 'UPDATER_RELEASE_URL_UNAVAILABLE';
+        throw error;
+      }
+
+      await shell.openExternal(releaseUrl);
+      return createSuccessResponse({ url: releaseUrl });
+    } catch (error) {
+      return createErrorResponse(error);
+    }
+  });
+
   // 开始下载更新
   ipcMain.handle(IPC_EVENTS.UPDATE_START_DOWNLOAD, async () => {
+    if (isManualReleaseDelivery(updateDelivery)) {
+      return createErrorResponse(
+        createManualUpdateRequiredError('start-download', updateDelivery)
+      );
+    }
+
     // 检查是否已有下载在进行中
     if (isDownloadingUpdate) {
       console.log('[Updater] Download already in progress, ignoring request');
@@ -1782,6 +3263,12 @@ async function setupUpdateHandlers() {
 
   // 安装更新
   ipcMain.handle(IPC_EVENTS.UPDATE_INSTALL, async () => {
+    if (isManualReleaseDelivery(updateDelivery)) {
+      return createErrorResponse(
+        createManualUpdateRequiredError('install', updateDelivery)
+      );
+    }
+
     // 检查是否已有安装在进行中
     if (isInstallingUpdate) {
       console.log('[Updater] Install already in progress, ignoring request');
@@ -1801,7 +3288,8 @@ async function setupUpdateHandlers() {
       console.log('[Updater] If the application does not restart automatically, please launch it manually');
       console.log('[Updater] ==========================================');
       
-      // 设置更新安装退出标志，跳过数据保存逻辑
+      await saveBeforeExit(mainWindow);
+      // The updater closes windows before before-quit. The checkpoint is complete.
       isUpdaterQuitting = true;
       console.log('[Updater] Set updater quit flag to skip data save');
       
@@ -1817,6 +3305,7 @@ async function setupUpdateHandlers() {
         message: 'Installation started, application will restart'
       });
     } catch (error) {
+      isUpdaterQuitting = false;
       console.error('[Updater] Install failed:', error);
       console.error('[Updater] ===== INSTALLATION ERROR =====');
       console.error('[Updater] Error details:', error.message);
@@ -1906,6 +3395,14 @@ async function setupUpdateHandlers() {
 
   // 下载特定版本（原子操作）
   ipcMain.handle(IPC_EVENTS.UPDATE_DOWNLOAD_SPECIFIC_VERSION, async (event, versionType) => {
+    if (isManualReleaseDelivery(updateDelivery)) {
+      return createErrorResponse(
+        createManualUpdateRequiredError('download-specific-version', updateDelivery, {
+          versionType,
+        })
+      );
+    }
+
     try {
       console.log('[Updater] Starting atomic download for version type:', versionType);
 

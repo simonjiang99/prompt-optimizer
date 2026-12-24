@@ -1,18 +1,56 @@
 export const config = {
   matcher: [
     /*
-     * 匹配除以下路径之外的所有路径:
-     * - api routes (以 /api/ 开头)
-     * - 静态文件 (以 . 结尾)
-     * - 其他静态资源
+     * 拦截所有路径（含 /index.html、/assets/* 与带点路径），
+     * 仅在 middleware 内部按完整 pathname 精确放行 /api/auth 与 /favicon.ico，
+     * 避免通过 /index.html 或静态资源路径绕过 ACCESS_PASSWORD 认证。
      */
-    '/((?!api|_next/static|_next/image|favicon.ico|assets/|.*\\.).*)' 
+    '/(.*)'
   ],
 };
 
-export default function middleware(request) {
+const ACCESS_TOKEN_DOMAIN = 'prompt-optimizer:vercel-access-token:v1';
+const PUBLIC_EXACT_PATHS = new Set(['/api/auth', '/favicon.ico']);
+const textEncoder = new TextEncoder();
+
+async function deriveAccessToken(password) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(password),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    textEncoder.encode(ACCESS_TOKEN_DOMAIN)
+  );
+  return Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    return false;
+  }
+  const bytesA = textEncoder.encode(a);
+  const bytesB = textEncoder.encode(b);
+  const maxLength = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < maxLength; i += 1) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export default async function middleware(request) {
   const url = new URL(request.url);
   const pathname = url.pathname;
+
+  // 登录/登出接口与站点图标仅按完整路径精确放行，避免前缀或扩展名绕过认证。
+  if (PUBLIC_EXACT_PATHS.has(pathname)) {
+    return;
+  }
 
   // 访问环境变量
   const accessPassword = process.env.ACCESS_PASSWORD;
@@ -22,7 +60,7 @@ export default function middleware(request) {
     return; // 什么都不返回，表示继续处理请求
   }
 
-  // 检查认证状态
+  // 检查认证状态（校验服务端 HMAC 派生令牌，避免明文密码 Cookie 与非常量时间比较）
   const cookieHeader = request.headers.get('cookie');
   let authenticated = false;
   
@@ -33,8 +71,9 @@ export default function middleware(request) {
     );
     
     if (accessTokenCookie) {
-      const accessToken = accessTokenCookie.split('=')[1];
-      authenticated = accessToken === accessPassword;
+      const accessToken = accessTokenCookie.trim().slice('vercel_access_token='.length);
+      const expectedToken = await deriveAccessToken(accessPassword);
+      authenticated = constantTimeEqual(accessToken, expectedToken);
     }
   }
   
@@ -320,4 +359,4 @@ function generateAuthPage(isChinese = true) {
     </script>
 </body>
 </html>`;
-} 
+}

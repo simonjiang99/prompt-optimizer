@@ -1,37 +1,59 @@
-import { ILLMService, Message, StreamHandlers, LLMResponse, ModelInfo, ModelOption } from './types';
-import { ModelConfig } from '../model/types';
-import { ModelManager } from '../model/manager';
-import { APIError, RequestConfigError } from './errors';
-import OpenAI from 'openai';
-import { GoogleGenerativeAI, GenerativeModel } from '@google/generative-ai';
-import { isVercel, getProxyUrl, isRunningInElectron } from '../../utils/environment';
+import { resolveRuntimeTextModel, type RuntimeModelSelection } from '../model/runtime-selection';
+import type {
+  ILLMService,
+  Message,
+  StreamHandlers,
+  LLMResponse,
+  VideoUnderstandingRequest,
+  ModelOption,
+  ToolDefinition,
+  TextModel,
+  TextConnectionTestDraft,
+  ITextAdapterRegistry
+} from './types';
+import type { TextModelConfig, ModelConfig } from '../model/types';
+import type { ModelManager } from '../model/manager';
+import { resolveTextModelMetadata } from '../model/metadata-resolver';
+import { validateTextModelConfig as validateTextModelDraftConfig } from '../model/validation';
+import { APIError, ModelConfigError, RequestConfigError } from './errors';
+import { isRunningInElectron } from '../../utils/environment';
+import { CHATGPT_SUBSCRIPTION_PROVIDER } from './adapters/chatgpt-subscription-adapter';
 import { ElectronLLMProxy } from './electron-proxy';
+import { TextAdapterRegistry } from './adapters/registry';
+import { mergeOverrides, splitOverridesBySchema } from '../model/parameter-utils';
 
 /**
- * LLM服务实现 - 基于官方SDK
+ * LLM服务实现 - 基于 Adapter 架构
  */
 export class LLMService implements ILLMService {
-  constructor(private modelManager: ModelManager) { }
+  private registry: ITextAdapterRegistry;
+
+  constructor(
+    private modelManager: Pick<ModelManager, 'getModel'>,
+    registry?: ITextAdapterRegistry
+  ) {
+    this.registry = registry ?? new TextAdapterRegistry();
+  }
 
   /**
    * 验证消息格式
    */
   private validateMessages(messages: Message[]): void {
     if (!Array.isArray(messages)) {
-      throw new RequestConfigError('消息必须是数组格式');
+      throw new RequestConfigError('Messages must be an array');
     }
     if (messages.length === 0) {
-      throw new RequestConfigError('消息列表不能为空');
+      throw new RequestConfigError('Messages array cannot be empty');
     }
     messages.forEach(msg => {
       if (!msg.role || !msg.content) {
-        throw new RequestConfigError('消息格式无效: 缺少必要字段');
+        throw new RequestConfigError('Invalid message format: missing required fields');
       }
-      if (!['system', 'user', 'assistant'].includes(msg.role)) {
-        throw new RequestConfigError(`不支持的消息类型: ${msg.role}`);
+      if (!['system', 'user', 'assistant', 'tool'].includes(msg.role)) {
+        throw new RequestConfigError(`Unsupported message role: ${msg.role}`);
       }
       if (typeof msg.content !== 'string') {
-        throw new RequestConfigError('消息内容必须是字符串');
+        throw new RequestConfigError('Message content must be a string');
       }
     });
   }
@@ -39,251 +61,24 @@ export class LLMService implements ILLMService {
   /**
    * 验证模型配置
    */
-  private validateModelConfig(modelConfig: ModelConfig): void {
+  private validateModelConfig(
+    modelConfig: TextModelConfig,
+    options: { allowDisabled?: boolean } = {}
+  ): void {
     if (!modelConfig) {
-      throw new RequestConfigError('模型配置不能为空');
+      throw new RequestConfigError('Model config cannot be empty');
     }
-    if (!modelConfig.provider) {
-      throw new RequestConfigError('模型提供商不能为空');
+    if (!modelConfig.providerMeta || !modelConfig.providerMeta.id) {
+      throw new RequestConfigError('Model provider metadata cannot be empty');
     }
-    // API key允许为空字符串，某些服务（如Ollama）不需要API key
-    if (!modelConfig.defaultModel) {
-      throw new RequestConfigError('默认模型不能为空');
+    if (!modelConfig.modelMeta || !modelConfig.modelMeta.id) {
+      throw new RequestConfigError('Model metadata cannot be empty');
     }
-    if (!modelConfig.enabled) {
-      throw new RequestConfigError('模型未启用');
+    // Default behavior: disabled models cannot be used for normal requests.
+    // Connection testing is allowed to bypass this check (align with image model test behavior).
+    if (!options.allowDisabled && !modelConfig.enabled) {
+      throw new RequestConfigError('Model is not enabled');
     }
-  }
-
-  /**
-   * 获取OpenAI实例
-   */
-  private getOpenAIInstance(modelConfig: ModelConfig, isStream: boolean = false): OpenAI {
-
-    const apiKey = modelConfig.apiKey || '';
-
-    // 处理baseURL，如果以'/chat/completions'结尾则去掉
-    let processedBaseURL = modelConfig.baseURL;
-    if (processedBaseURL?.endsWith('/chat/completions')) {
-      processedBaseURL = processedBaseURL.slice(0, -'/chat/completions'.length);
-    }
-
-    // 使用代理处理跨域问题（仅在 Vercel 环境）
-    let finalBaseURL = processedBaseURL;
-    if (modelConfig.useVercelProxy === true && isVercel() && processedBaseURL) {
-      finalBaseURL = getProxyUrl(processedBaseURL, isStream);
-      console.log(`使用${isStream ? '流式' : ''}API代理:`, finalBaseURL);
-    }
-
-    // 创建OpenAI实例配置
-    const defaultTimeout = isStream ? 90000 : 60000;
-    const timeout = modelConfig.llmParams?.timeout !== undefined
-                    ? modelConfig.llmParams.timeout
-                    : defaultTimeout;
-    
-    const config: any = {
-      apiKey: apiKey,
-      baseURL: finalBaseURL,
-      timeout: timeout,
-      maxRetries: isStream ? 2 : 3
-    };
-
-    // In any browser-like environment, we must set this flag to true 
-    // to bypass the SDK's environment check.
-    if (typeof window !== 'undefined') {
-      config.dangerouslyAllowBrowser = true;
-      console.log('[LLM Service] Browser-like environment detected. Setting dangerouslyAllowBrowser=true.');
-    }
-
-    const instance = new OpenAI(config);
-
-    return instance;
-  }
-
-  /**
-   * 获取Gemini实例
-   */
-  private getGeminiModel(modelConfig: ModelConfig, systemInstruction?: string, isStream: boolean = false): GenerativeModel {
-    const apiKey = modelConfig.apiKey || '';
-
-    // 创建GoogleGenerativeAI实例 - 旧版本直接传入字符串API key
-    const genAI = new GoogleGenerativeAI(apiKey);
-
-    // 创建模型配置
-    const modelOptions: any = {
-      model: modelConfig.defaultModel
-    };
-
-    // 如果有系统指令，添加到模型配置中
-    if (systemInstruction) {
-      modelOptions.systemInstruction = systemInstruction;
-    }
-
-    // 处理baseURL，如果以'/v1beta'结尾则去掉
-    let processedBaseURL = modelConfig.baseURL;
-    if (processedBaseURL?.endsWith('/v1beta')) {
-      processedBaseURL = processedBaseURL.slice(0, -'/v1beta'.length);
-    }
-    // 使用代理处理跨域问题（仅在 Vercel 环境）
-    let finalBaseURL = processedBaseURL;
-    if (modelConfig.useVercelProxy === true && isVercel() && processedBaseURL) {
-      finalBaseURL = getProxyUrl(processedBaseURL, isStream);
-      console.log(`使用${isStream ? '流式' : ''}API代理:`, finalBaseURL);
-    }
-    return genAI.getGenerativeModel(modelOptions, { "baseUrl": finalBaseURL });
-  }
-
-  /**
-   * 发送OpenAI消息（结构化格式）
-   */
-  private async sendOpenAIMessageStructured(messages: Message[], modelConfig: ModelConfig): Promise<LLMResponse> {
-    const openai = this.getOpenAIInstance(modelConfig);
-
-    const formattedMessages = messages.map(msg => ({
-      role: msg.role,
-      content: msg.content
-    }));
-
-    const {
-      timeout, // Handled in getOpenAIInstance
-      model: llmParamsModel, // Avoid overriding main model
-      messages: llmParamsMessages, // Avoid overriding main messages
-      ...restLlmParams
-    } = modelConfig.llmParams || {};
-
-    const completionConfig: any = {
-      model: modelConfig.defaultModel,
-      messages: formattedMessages,
-      ...restLlmParams // Spread other params from llmParams
-    };
-
-    try {
-      const response = await openai.chat.completions.create(completionConfig);
-
-      // 处理响应中的 reasoning_content 和普通 content
-      const choice = response.choices[0];
-      if (!choice?.message) {
-        throw new Error('未收到有效的响应');
-      }
-
-      let content = choice.message.content || '';
-      let reasoning = '';
-
-      // 处理推理内容（如果存在）
-      // SiliconFlow 等提供商在 choice.message 中并列提供 reasoning_content 字段
-      if ((choice.message as any).reasoning_content) {
-        reasoning = (choice.message as any).reasoning_content;
-      } else {
-        // 检测并分离content中的think标签
-        const thinkMatch = content.match(/<think>(.*?)<\/think>/s);
-        if (thinkMatch) {
-          reasoning = thinkMatch[1];
-          content = content.replace(/<think>.*?<\/think>/s, '').trim();
-        }
-      }
-
-      const result: LLMResponse = {
-        content: content,
-        reasoning: reasoning || undefined,
-        metadata: {
-          model: modelConfig.defaultModel,
-          finishReason: choice.finish_reason || undefined
-        }
-      };
-
-      return result;
-    } catch (error) {
-      console.error('OpenAI API调用失败:', error);
-      throw new Error(`OpenAI API调用失败: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-
-
-  /**
-   * 发送Gemini消息（结构化格式）
-   */
-  private async sendGeminiMessageStructured(messages: Message[], modelConfig: ModelConfig): Promise<LLMResponse> {
-    // 提取系统消息
-    const systemMessages = messages.filter(msg => msg.role === 'system');
-    const systemInstruction = systemMessages.length > 0
-      ? systemMessages.map(msg => msg.content).join('\n')
-      : '';
-
-    // 获取带有系统指令的模型实例
-    const model = this.getGeminiModel(modelConfig, systemInstruction, false);
-
-    // 过滤出用户和助手消息
-    const conversationMessages = messages.filter(msg => msg.role !== 'system');
-
-    // 创建聊天会话
-    const generationConfig = this.buildGeminiGenerationConfig(modelConfig.llmParams);
-
-    const chatOptions: any = {
-      history: this.formatGeminiHistory(conversationMessages)
-    };
-    if (Object.keys(generationConfig).length > 0) {
-      chatOptions.generationConfig = generationConfig;
-    }
-    const chat = model.startChat(chatOptions);
-
-    // 获取最后一条用户消息
-    const lastUserMessage = conversationMessages.length > 0 &&
-      conversationMessages[conversationMessages.length - 1].role === 'user'
-      ? conversationMessages[conversationMessages.length - 1].content
-      : '';
-
-    // 如果没有用户消息，返回空响应
-    if (!lastUserMessage) {
-      return {
-        content: '',
-        metadata: {
-          model: modelConfig.defaultModel
-        }
-      };
-    }
-
-    // 发送消息并获取响应
-    const result = await chat.sendMessage(lastUserMessage);
-    
-    return {
-      content: result.response.text(),
-      metadata: {
-        model: modelConfig.defaultModel
-      }
-    };
-  }
-
-
-
-  /**
-   * 格式化Gemini历史消息
-   */
-  private formatGeminiHistory(messages: Message[]): any[] {
-    if (messages.length <= 1) {
-      return [];
-    }
-
-    // 排除最后一条消息（将由sendMessage单独发送）
-    const historyMessages = messages.slice(0, -1);
-    const formattedHistory = [];
-
-    for (let i = 0; i < historyMessages.length; i++) {
-      const msg = historyMessages[i];
-      if (msg.role === 'user') {
-        formattedHistory.push({
-          role: 'user',
-          parts: [{ text: msg.content }]
-        });
-      } else if (msg.role === 'assistant') {
-        formattedHistory.push({
-          role: 'model',
-          parts: [{ text: msg.content }]
-        });
-      }
-    }
-
-    return formattedHistory;
   }
 
   /**
@@ -292,34 +87,30 @@ export class LLMService implements ILLMService {
   async sendMessageStructured(messages: Message[], provider: string): Promise<LLMResponse> {
     try {
       if (!provider) {
-        throw new RequestConfigError('模型提供商不能为空');
+        throw new RequestConfigError('Model provider cannot be empty');
       }
 
       const modelConfig = await this.modelManager.getModel(provider);
       if (!modelConfig) {
-        throw new RequestConfigError(`模型 ${provider} 不存在`);
+        throw new RequestConfigError(`Model ${provider} not found`);
       }
 
       this.validateModelConfig(modelConfig);
       this.validateMessages(messages);
 
-      console.log('发送消息:', {
-        provider: modelConfig.provider,
-        model: modelConfig.defaultModel,
-        messagesCount: messages.length
-      });
+      // 通过 Registry 获取 Adapter
+      const adapter = this.registry.getAdapter(modelConfig.providerMeta.id);
 
-      if (modelConfig.provider === 'gemini') {
-        return this.sendGeminiMessageStructured(messages, modelConfig);
-      } else {
-        // OpenAI兼容格式的API，包括DeepSeek和自定义模型
-        return this.sendOpenAIMessageStructured(messages, modelConfig);
-      }
+      const runtimeConfig = this.prepareRuntimeConfig(modelConfig);
+
+      // 使用 Adapter 发送消息
+      return await adapter.sendMessage(messages, runtimeConfig);
+
     } catch (error: any) {
-      if (error instanceof RequestConfigError || error instanceof APIError) {
+      if (error instanceof RequestConfigError || error instanceof APIError || error?.code?.startsWith?.('chatgptSubscription.')) {
         throw error;
       }
-      throw new APIError(`发送消息失败: ${error.message}`);
+      throw new APIError(`Failed to send message: ${error.message}`);
     }
   }
 
@@ -335,341 +126,216 @@ export class LLMService implements ILLMService {
   }
 
   /**
-   * 发送消息（流式，支持结构化和传统格式）
+   * 发送消息（流式,支持结构化和传统格式）
    */
   async sendMessageStream(
     messages: Message[],
     provider: string,
-    callbacks: StreamHandlers
+    callbacks: StreamHandlers,
+    selection?: RuntimeModelSelection
   ): Promise<void> {
     try {
-      console.log('开始流式请求:', { provider, messagesCount: messages.length });
       this.validateMessages(messages);
 
-      const modelConfig = await this.modelManager.getModel(provider);
+      const snapshot = selection?.configSnapshot;
+      const modelConfig = snapshot?.providerMeta?.id === CHATGPT_SUBSCRIPTION_PROVIDER
+        ? await this.modelManager.getModel(snapshot.id)
+        : snapshot ?? await this.modelManager.getModel(provider);
       if (!modelConfig) {
-        throw new RequestConfigError(`模型 ${provider} 不存在`);
+        throw new RequestConfigError(`Model ${provider} not found`);
       }
 
       this.validateModelConfig(modelConfig);
 
-      console.log('获取到模型实例:', {
-        provider: modelConfig.provider,
-        model: modelConfig.defaultModel
-      });
+      // 通过 Registry 获取 Adapter
+      const adapter = this.registry.getAdapter(modelConfig.providerMeta.id);
 
-      if (modelConfig.provider === 'gemini') {
-        await this.streamGeminiMessage(messages, modelConfig, callbacks);
-      } else {
-        // OpenAI兼容格式的API，包括DeepSeek和自定义模型
-        await this.streamOpenAIMessage(messages, modelConfig, callbacks);
-      }
+      const chosen = snapshot?.providerMeta?.id === CHATGPT_SUBSCRIPTION_PROVIDER
+        ? { modelId: selection?.modelId || snapshot.modelMeta.id, paramOverrides: selection?.paramOverrides ?? snapshot.paramOverrides }
+        : selection;
+      const runtimeConfig = this.prepareRuntimeConfig(chosen?.modelId ? resolveRuntimeTextModel(modelConfig, chosen, this.registry) : modelConfig);
+
+      // 使用 Adapter 发送流式消息
+      await adapter.sendMessageStream(messages, runtimeConfig, callbacks);
+
     } catch (error) {
-      console.error('流式请求失败:', error);
+      console.error('Stream request failed:', error);
       callbacks.onError(error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
   }
 
-
-
   /**
-   * 处理流式内容中的think标签（用于流式场景）
+   * 发送消息（流式,支持工具调用）
+   * 🆕 支持工具调用的流式消息发送
    */
-  private processStreamContentWithThinkTags(
-    content: string, 
-    callbacks: StreamHandlers,
-    thinkState: { isInThinkMode: boolean; buffer: string }
-  ): void {
-    // 如果没有推理回调，直接发送到主要内容流
-    if (!callbacks.onReasoningToken) {
-      callbacks.onToken(content);
-      return;
-    }
-
-    // 将新内容添加到缓冲区
-    thinkState.buffer += content;
-    let remaining = thinkState.buffer;
-    let processed = '';
-    
-    while (remaining.length > 0) {
-      if (!thinkState.isInThinkMode) {
-        // 不在think模式中，查找<think>标签
-        const thinkStartIndex = remaining.indexOf('<think>');
-        
-        if (thinkStartIndex !== -1) {
-          // 找到了开始标签
-          // 发送开始标签前的内容到主要流
-          if (thinkStartIndex > 0) {
-            const beforeThink = remaining.slice(0, thinkStartIndex);
-            callbacks.onToken(beforeThink);
-            processed += beforeThink + '<think>';
-          } else {
-            processed += '<think>';
-          }
-          
-          // 进入think模式
-          thinkState.isInThinkMode = true;
-          remaining = remaining.slice(thinkStartIndex + 7); // 7 = '<think>'.length
-        } else {
-          // 没有找到开始标签
-          // 检查buffer末尾是否可能是不完整的标签开始
-          if (remaining.endsWith('<') || remaining.endsWith('<t') || 
-              remaining.endsWith('<th') || remaining.endsWith('<thi') || 
-              remaining.endsWith('<thin') || remaining.endsWith('<think')) {
-            // 可能是不完整的标签，保留在buffer中等待更多内容
-            thinkState.buffer = remaining;
-            return;
-          } else {
-            // 确定没有标签，发送所有内容到主要流
-            callbacks.onToken(remaining);
-            processed += remaining;
-            remaining = '';
-          }
-        }
-      } else {
-        // 在think模式中，查找</think>标签
-        const thinkEndIndex = remaining.indexOf('</think>');
-        
-        if (thinkEndIndex !== -1) {
-          // 找到了结束标签
-          // 发送结束标签前的内容到推理流
-          if (thinkEndIndex > 0) {
-            const thinkContent = remaining.slice(0, thinkEndIndex);
-            callbacks.onReasoningToken(thinkContent);
-          }
-          
-          // 退出think模式
-          thinkState.isInThinkMode = false;
-          processed += remaining.slice(0, thinkEndIndex) + '</think>';
-          remaining = remaining.slice(thinkEndIndex + 8); // 8 = '</think>'.length
-        } else {
-          // 没有找到结束标签
-          // 检查buffer末尾是否可能是不完整的结束标签
-          if (remaining.endsWith('<') || remaining.endsWith('</') || 
-              remaining.endsWith('</t') || remaining.endsWith('</th') || 
-              remaining.endsWith('</thi') || remaining.endsWith('</thin') || 
-              remaining.endsWith('</think')) {
-            // 可能是不完整的结束标签，保留在buffer中等待更多内容
-            thinkState.buffer = remaining;
-            return;
-          } else {
-            // 确定是think内容，发送到推理流
-            callbacks.onReasoningToken(remaining);
-            processed += remaining;
-            remaining = '';
-          }
-        }
-      }
-    }
-    
-    // 更新缓冲区为已处理的内容
-    thinkState.buffer = '';
-  }
-
-  /**
-   * 流式发送OpenAI消息
-   */
-  private async streamOpenAIMessage(
+  async sendMessageStreamWithTools(
     messages: Message[],
-    modelConfig: ModelConfig,
+    provider: string,
+    tools: ToolDefinition[],
     callbacks: StreamHandlers
   ): Promise<void> {
     try {
-      // 获取流式OpenAI实例
-      const openai = this.getOpenAIInstance(modelConfig, true);
+      this.validateMessages(messages);
 
-      const formattedMessages = messages.map(msg => ({
-        role: msg.role,
-        content: msg.content
-      }));
-
-      console.log('开始创建流式请求...');
-      const {
-        timeout, // Handled in getOpenAIInstance
-        model: llmParamsModel, // Avoid overriding main model
-        messages: llmParamsMessages, // Avoid overriding main messages
-        stream: llmParamsStream, // Avoid overriding main stream flag
-        ...restLlmParams
-      } = modelConfig.llmParams || {};
-
-      const completionConfig: any = {
-        model: modelConfig.defaultModel,
-        messages: formattedMessages,
-        stream: true, // Essential for streaming
-        ...restLlmParams // User-defined parameters from llmParams
-      };
-      
-      // 直接使用流式响应，无需类型转换
-      const stream = await openai.chat.completions.create(completionConfig);
-
-      console.log('成功获取到流式响应');
-
-      // 使用类型断言来确保TypeScript知道这是流式响应
-      let accumulatedReasoning = '';
-      let accumulatedContent = '';
-      
-      // think标签状态跟踪
-      const thinkState = { isInThinkMode: false, buffer: '' };
-
-      for await (const chunk of stream as any) {
-        // 处理推理内容（SiliconFlow 等提供商在 delta 中提供 reasoning_content）
-        const reasoningContent = chunk.choices[0]?.delta?.reasoning_content || '';
-        if (reasoningContent) {
-          accumulatedReasoning += reasoningContent;
-          
-          // 如果有推理回调，发送推理内容
-          if (callbacks.onReasoningToken) {
-            callbacks.onReasoningToken(reasoningContent);
-          }
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-
-        // 处理主要内容
-        const content = chunk.choices[0]?.delta?.content || '';
-        if (content) {
-          accumulatedContent += content;
-          
-          // 使用流式think标签处理
-          this.processStreamContentWithThinkTags(content, callbacks, thinkState);
-          
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
+      const modelConfig = await this.modelManager.getModel(provider);
+      if (!modelConfig) {
+        throw new RequestConfigError(`Model ${provider} not found`);
       }
 
-      console.log('流式响应完成');
-      
-      // 构建完整响应
-      const response: LLMResponse = {
-        content: accumulatedContent,
-        reasoning: accumulatedReasoning || undefined,
-        metadata: {
-          model: modelConfig.defaultModel
-        }
-      };
+      this.validateModelConfig(modelConfig);
 
-      callbacks.onComplete(response);
+      // 通过 Registry 获取 Adapter
+      const adapter = this.registry.getAdapter(modelConfig.providerMeta.id);
+
+      const runtimeConfig = this.prepareRuntimeConfig(modelConfig);
+
+      // 使用 Adapter 发送带工具的流式消息
+      await adapter.sendMessageStreamWithTools(messages, runtimeConfig, tools, callbacks);
+
     } catch (error) {
-      console.error('流式处理过程中出错:', error);
+      console.error('Stream request with tools failed:', error);
       callbacks.onError(error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
   }
 
+
   /**
-   * 流式发送Gemini消息
+   * 测试连接（支持传入内存草稿，无需提前落盘）
    */
-  private async streamGeminiMessage(
-    messages: Message[],
-    modelConfig: ModelConfig,
-    callbacks: StreamHandlers
+  async testConnection(
+    provider: string,
+    draft?: TextConnectionTestDraft
   ): Promise<void> {
-    // 提取系统消息
-    const systemMessages = messages.filter(msg => msg.role === 'system');
-    const systemInstruction = systemMessages.length > 0
-      ? systemMessages.map(msg => msg.content).join('\n')
-      : '';
-
-    // 获取带有系统指令的模型实例
-    const model = this.getGeminiModel(modelConfig, systemInstruction, true);
-
-    // 过滤出用户和助手消息
-    const conversationMessages = messages.filter(msg => msg.role !== 'system');
-
-    // 创建聊天会话
-    const generationConfig = this.buildGeminiGenerationConfig(modelConfig.llmParams);
-
-    const chatOptions: any = {
-      history: this.formatGeminiHistory(conversationMessages)
-    };
-    if (Object.keys(generationConfig).length > 0) {
-      chatOptions.generationConfig = generationConfig;
-    }
-    const chat = model.startChat(chatOptions);
-
-    // 获取最后一条用户消息
-    const lastUserMessage = conversationMessages.length > 0 &&
-      conversationMessages[conversationMessages.length - 1].role === 'user'
-      ? conversationMessages[conversationMessages.length - 1].content
-      : '';
-
-    // 如果没有用户消息，发送空响应
-    if (!lastUserMessage) {
-      const response: LLMResponse = {
-        content: '',
-        metadata: {
-          model: modelConfig.defaultModel
-        }
-      };
-      
-      callbacks.onComplete(response);
-      return;
-    }
-
-    try {
-      console.log('开始创建Gemini流式请求...');
-      const result = await chat.sendMessageStream(lastUserMessage);
-
-      console.log('成功获取到流式响应');
-      
-      let accumulatedContent = '';
-
-      for await (const chunk of result.stream) {
-        const text = chunk.text();
-        if (text) {
-          accumulatedContent += text;
-          callbacks.onToken(text);
-          // 添加小延迟，让UI有时间更新
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-      }
-
-      console.log('流式响应完成');
-      
-      // 构建完整响应
-      const response: LLMResponse = {
-        content: accumulatedContent,
-        metadata: {
-          model: modelConfig.defaultModel
-        }
-      };
-
-      callbacks.onComplete(response);
-    } catch (error) {
-      console.error('流式处理过程中出错:', error);
-      callbacks.onError(error instanceof Error ? error : new Error(String(error)));
-      throw error;
-    }
-  }
-
-  /**
-   * 测试连接
-   */
-  async testConnection(provider: string): Promise<void> {
     try {
       if (!provider) {
-        throw new RequestConfigError('模型提供商不能为空');
+        throw new RequestConfigError('Model provider cannot be empty');
       }
-      console.log('测试连接provider:', {
-        provider: provider,
-      });
+
+      const draftProviderId = draft?.providerId?.trim() || undefined;
+      if (draft?.skipStoredLookup && !draft.connectionConfig) {
+        throw new RequestConfigError('connectionConfig is required when skipStoredLookup is enabled');
+      }
+
+      const storedConfig = draft?.skipStoredLookup
+        ? undefined
+        : await this.modelManager.getModel(provider);
+
+      if (
+        draftProviderId &&
+        storedConfig &&
+        storedConfig.providerMeta.id !== draftProviderId &&
+        !draft?.connectionConfig
+      ) {
+        throw new RequestConfigError(
+          `Cannot switch test provider from '${storedConfig.providerMeta.id}' to '${draftProviderId}' without connectionConfig`
+        );
+      }
+
+      const isFullConnectionDraft = draft?.connectionConfig !== undefined;
+      const shouldBuildTransientFromAdapter = Boolean(
+        isFullConnectionDraft &&
+        (!storedConfig || (draftProviderId && storedConfig.providerMeta.id !== draftProviderId))
+      );
+
+      let baseConfig: TextModelConfig | undefined = storedConfig;
+      if (shouldBuildTransientFromAdapter && draft?.connectionConfig) {
+        const targetProviderId = draftProviderId || provider;
+        const adapter = this.registry.getAdapter(targetProviderId);
+        const providerMeta = adapter.getProvider();
+        const adapterModels = adapter.getModels();
+        const requestedModelId = draft.modelId?.trim();
+        const matchedModel = requestedModelId
+          ? adapterModels.find((item) => item.id === requestedModelId) ?? adapter.buildDefaultModel(requestedModelId)
+          : adapterModels[0] ?? adapter.buildDefaultModel(targetProviderId);
+        baseConfig = {
+          id: provider,
+          name: providerMeta.name,
+          enabled: false,
+          providerId: providerMeta.id,
+          modelId: matchedModel.id,
+          providerMeta,
+          modelMeta: matchedModel,
+          connectionConfig: { ...draft.connectionConfig },
+          paramOverrides: draft.paramOverrides ? { ...draft.paramOverrides } : {},
+        };
+      }
+      if (!baseConfig) {
+        throw new RequestConfigError(`Model ${provider} not found`);
+      }
+
+      let testConfig: TextModelConfig;
+      if (isFullConnectionDraft && draft?.connectionConfig) {
+        // Full API editor / quick-setup draft: use saved-model metadata & parameter preparation
+        // (preserving custom body parameters like `paramOverrides.headers`) and enforce the same
+        // save-time parameter validation before sending any network request.
+        const targetProviderId = draftProviderId || baseConfig.providerId || baseConfig.providerMeta.id;
+        const targetModelId = draft.modelId?.trim() || baseConfig.modelMeta.id;
+        const metadata = resolveTextModelMetadata({
+          providerId: targetProviderId,
+          modelId: targetModelId,
+          registry: this.registry,
+          existingProviderMeta: baseConfig.providerMeta,
+          existingModelMeta: baseConfig.modelMeta,
+        });
+        testConfig = {
+          ...baseConfig,
+          ...metadata,
+          providerId: metadata.providerMeta.id,
+          modelId: metadata.modelMeta.id,
+          connectionConfig: { ...draft.connectionConfig },
+          paramOverrides:
+            draft.paramOverrides !== undefined
+              ? { ...draft.paramOverrides }
+              : { ...(baseConfig.paramOverrides ?? {}) },
+          customParamOverrides:
+            draft.paramOverrides !== undefined ? undefined : baseConfig.customParamOverrides,
+        };
+        validateTextModelDraftConfig(testConfig, {
+          previousConfig: storedConfig,
+          registry: this.registry,
+        });
+      } else if (draft !== undefined) {
+        // Runtime / subscription draft (e.g. ChatGPT subscription editor or explicit `{}`):
+        // resolve through RuntimeModelSelection while clearing removed overrides.
+        testConfig = resolveRuntimeTextModel(
+          { ...baseConfig, paramOverrides: {}, customParamOverrides: undefined },
+          draft,
+          this.registry
+        );
+      } else {
+        testConfig = baseConfig;
+      }
+
+      // Align with image model connection testing: allow testing even if the model is disabled.
+      this.validateModelConfig(testConfig, { allowDisabled: true });
 
       // 发送一个简单的测试消息
       const testMessages: Message[] = [
         {
           role: 'user',
-          content: '请回答ok'
+          content: 'Please reply ok'
         }
       ];
 
-      // 使用 sendMessage 进行测试
-      await this.sendMessage(testMessages, provider);
+      this.validateMessages(testMessages);
+
+      // Send directly through the adapter to avoid the normal "enabled" constraint.
+      const adapter = this.registry.getAdapter(testConfig.providerMeta.id);
+      const runtimeConfig = this.prepareRuntimeConfig(testConfig);
+      await adapter.sendMessage(testMessages, runtimeConfig);
 
     } catch (error: any) {
-      if (error instanceof RequestConfigError || error instanceof APIError) {
+      if (
+        error instanceof RequestConfigError ||
+        error instanceof APIError ||
+        error instanceof ModelConfigError ||
+        error?.code?.startsWith?.('chatgptSubscription.')
+      ) {
         throw error;
       }
-      throw new APIError(`连接测试失败: ${error.message}`);
+      throw new APIError(`Connection test failed: ${error.message}`);
     }
   }
 
@@ -680,48 +346,38 @@ export class LLMService implements ILLMService {
    */
   async fetchModelList(
     provider: string,
-    customConfig?: Partial<ModelConfig>
+    customConfig?: Partial<TextModelConfig> | Partial<ModelConfig>
   ): Promise<ModelOption[]> {
     try {
-      // 获取基础配置
-      let modelConfig = await this.modelManager.getModel(provider);
-
-      // 如果提供了自定义配置，则合并到基础配置
-      if (customConfig) {
-        modelConfig = {
-          ...modelConfig,
-          ...(customConfig as ModelConfig),
-        };
+      const configId = provider === CHATGPT_SUBSCRIPTION_PROVIDER && customConfig && 'id' in customConfig
+        ? customConfig.id : provider;
+      const baseConfig = configId ? await this.modelManager.getModel(configId) : undefined;
+      if (baseConfig?.providerId === CHATGPT_SUBSCRIPTION_PROVIDER) {
+        return (baseConfig.availableModels ?? []).map(model => ({ value: model.id, label: model.name }));
       }
+      if (provider === CHATGPT_SUBSCRIPTION_PROVIDER) return [];
+      const modelConfig = await this.buildEffectiveModelConfig(provider, baseConfig, customConfig);
 
-      if (!modelConfig) {
-        console.warn(`模型 ${provider} 不存在，使用自定义配置`);
-        if (!customConfig) {
-          throw new RequestConfigError(`模型 ${provider} 不存在`);
-        }
-        modelConfig = customConfig as ModelConfig;
-      }
+      // 使用 Registry 获取模型列表
+      const providerId = modelConfig.providerMeta.id;
+      let models: TextModel[] = [];
 
-      // 验证必要的配置（仅验证API URL）
-      if (!modelConfig.baseURL) {
-        throw new RequestConfigError('API URL不能为空');
-      }
-      // API key允许为空字符串，某些服务（如Ollama）不需要API key
+      // NOTE: Registry.getModels() will silently fall back to static models when dynamic fetch fails.
+      // For explicit "fetch model list" actions, we want to surface the failure so UI can avoid
+      // misleading "success" toasts and optionally fall back with a warning.
+      if (this.registry.supportsDynamicModels(providerId)) {
+        const dynamicModels = await this.registry.getDynamicModels(providerId, modelConfig);
 
-      let models: ModelInfo[] = [];
+        const staticModels = this.registry.getStaticModels(providerId);
+        const dynamicIds = new Set(dynamicModels.map((m) => m.id));
 
-      // 根据不同提供商实现不同的获取模型列表逻辑
-      console.log(`获取 ${modelConfig.name || provider} 的模型列表`);
-
-      if (provider === 'gemini' || modelConfig.provider === 'gemini') {
-        models = await this.fetchGeminiModelsInfo(modelConfig);
-      } else if (provider === 'anthropic' || modelConfig.provider === 'anthropic') {
-        models = await this.fetchAnthropicModelsInfo(modelConfig);
-      } else if (provider === 'deepseek' || modelConfig.provider === 'deepseek') {
-        models = await this.fetchDeepSeekModelsInfo(modelConfig);
+        // Merge static + dynamic for completeness; dynamic wins.
+        models = [
+          ...dynamicModels,
+          ...staticModels.filter((m) => !dynamicIds.has(m.id))
+        ];
       } else {
-        // OpenAI兼容格式的API，包括自定义模型和Ollama
-        models = await this.fetchOpenAICompatibleModelsInfo(modelConfig);
+        models = this.registry.getStaticModels(providerId);
       }
 
       // 转换为选项格式
@@ -730,143 +386,120 @@ export class LLMService implements ILLMService {
         label: model.name
       }));
     } catch (error: any) {
-      console.error('获取模型列表失败:', error);
+      console.error('Failed to fetch model list:', error);
       if (error instanceof RequestConfigError || error instanceof APIError) {
         throw error;
       }
-      throw new APIError(`获取模型列表失败: ${error.message}`);
+      throw new APIError(`Failed to fetch model list: ${error.message}`);
     }
+  }
+
+  async sendVideoUnderstanding(request: VideoUnderstandingRequest, modelKey: string): Promise<LLMResponse> {
+    const modelConfig = await this.modelManager.getModel(modelKey)
+    if (!modelConfig) throw new RequestConfigError(`Model ${modelKey} not found`)
+    this.validateModelConfig(modelConfig)
+    const adapter = this.registry.getAdapter(modelConfig.providerMeta.id)
+    return adapter.sendVideoUnderstanding(request, this.prepareRuntimeConfig(modelConfig))
+  }
+
+  private prepareRuntimeConfig(modelConfig: TextModelConfig): TextModelConfig {
+    const schema = modelConfig.modelMeta?.parameterDefinitions ?? [];
+
+    // 合并参数：支持旧格式的 customParamOverrides（向后兼容）
+    // 优先级：requestOverrides > customOverrides
+    // requestOverrides 包含当前 paramOverrides（可能已合并或未合并）
+    // customOverrides 确保旧数据的自定义参数不丢失
+    const mergedOverrides = mergeOverrides({
+      schema,
+      includeDefaults: false,
+      customOverrides: modelConfig.customParamOverrides,  // 🔧 兼容旧格式：自定义参数
+      requestOverrides: modelConfig.paramOverrides        // 当前参数（包含内置 + 可能已合并的自定义）
+    });
+
+    return {
+      ...modelConfig,
+      paramOverrides: mergedOverrides
+    };
   }
 
   /**
-   * 获取OpenAI兼容API的模型信息
+   * 构建用于获取模型列表的有效模型配置
+   * 支持 TextModelConfig 与 传统 ModelConfig 两种输入结构
    */
-  private async fetchOpenAICompatibleModelsInfo(modelConfig: ModelConfig): Promise<ModelInfo[]> {
-    const openai = this.getOpenAIInstance(modelConfig);
+  private async buildEffectiveModelConfig(
+    provider: string,
+    baseConfig?: TextModelConfig | null,
+    customConfig?: Partial<TextModelConfig> | Partial<ModelConfig>
+  ): Promise<TextModelConfig> {
+    const customTextConfig = isTextConfigLike(customConfig) ? customConfig : undefined;
+    const customLegacyConfig = isLegacyConfigLike(customConfig) ? customConfig : undefined;
 
-    try {
-      // 尝试标准 OpenAI 格式的模型列表请求
-      const response = await openai.models.list();
-      console.log('API返回的原始模型列表:', response);
+    const providerId = (
+      customTextConfig?.providerMeta?.id ??
+      normalizeLegacyProviderId(customLegacyConfig?.provider) ??
+      baseConfig?.providerMeta.id ??
+      provider
+    ).toLowerCase();
+    const baseProviderId = baseConfig?.providerMeta.id?.toLowerCase();
 
-      // 只处理标准 OpenAI 格式
-      if (response && response.data && Array.isArray(response.data)) {
-        return response.data
-          .map(model => ({
-            id: model.id,
-            name: model.id
-          }))
-          .sort((a, b) => a.id.localeCompare(b.id));
-      }
+    const adapter = this.registry.getAdapter(providerId);
 
-      // 如果格式不匹配标准格式，记录并返回空数组
-      console.warn('API返回格式与预期不符:', response);
-      return [];
+    const desiredModelId = (
+      customTextConfig?.modelMeta?.id ??
+      customLegacyConfig?.defaultModel ??
+      (baseProviderId === providerId ? baseConfig?.modelMeta.id : undefined) ??
+      adapter.getModels()[0]?.id ??
+      providerId
+    );
 
-    } catch (error: any) {
-      console.error('获取模型列表失败:', error);
-      console.log('错误详情:', error.response?.data || error.message);
+    const { providerMeta, modelMeta } = resolveTextModelMetadata({
+      providerId,
+      modelId: desiredModelId,
+      registry: this.registry,
+      existingProviderMeta: customTextConfig?.providerMeta ?? (baseProviderId === providerId ? baseConfig?.providerMeta : undefined),
+      existingModelMeta: customTextConfig?.modelMeta ?? (baseProviderId === providerId ? baseConfig?.modelMeta : undefined)
+    });
 
-      // 发生错误时返回空数组
-      return [];
+    const connectionConfig = {
+      ...(baseConfig?.connectionConfig ?? {}),
+      ...(customTextConfig?.connectionConfig ?? {})
+    };
+
+    if (customLegacyConfig?.apiKey) {
+      connectionConfig.apiKey = customLegacyConfig.apiKey;
     }
-  }
-  /**
-   * 获取Gemini模型信息
-   */
-  private async fetchGeminiModelsInfo(modelConfig: ModelConfig): Promise<ModelInfo[]> {
-    console.log(`获取${modelConfig.name || 'Gemini'}的模型列表`);
-
-    // Gemini API没有直接获取模型列表的接口，返回预定义列表
-    return [
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash' }
-    ];
-  }
-
-  /**
-   * 获取Anthropic模型信息
-   */
-  private async fetchAnthropicModelsInfo(modelConfig: ModelConfig): Promise<ModelInfo[]> {
-    console.log(`获取${modelConfig.name || 'Anthropic'}的模型列表`);
-
-    // Anthropic API的获取模型列表功能未兼容openai格式，所以这里返回一个默认列表
-    return [
-      { id: 'claude-opus-4-20250514', name: 'Claude 4.0 Opus' },
-      { id: 'claude-sonnet-4-20250514', name: 'Claude 4.0 Sonnet' },
-      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet' },
-      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku' }
-    ];
-  }
-
-  /**
-   * 获取DeepSeek模型信息
-   */
-  private async fetchDeepSeekModelsInfo(modelConfig: ModelConfig): Promise<ModelInfo[]> {
-    console.log(`获取${modelConfig.name || 'DeepSeek'}的模型列表`);
-
-    try {
-      // 尝试使用OpenAI兼容API获取模型列表
-      return await this.fetchOpenAICompatibleModelsInfo(modelConfig);
-    } catch (error) {
-      console.error('获取DeepSeek模型列表失败，使用默认列表:', error);
-
-      // 返回默认模型
-      return [
-        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-        { id: 'deepseek-coder', name: 'DeepSeek Coder' }
-      ];
+    if (customLegacyConfig?.baseURL) {
+      connectionConfig.baseURL = customLegacyConfig.baseURL;
     }
+    if (!connectionConfig.baseURL && providerMeta.defaultBaseURL) {
+      connectionConfig.baseURL = providerMeta.defaultBaseURL;
+    }
+
+    const schema = modelMeta.parameterDefinitions ?? [];
+    const legacySplit = splitOverridesBySchema(schema, customLegacyConfig?.llmParams ?? {});
+    const combinedBuiltIn = {
+      ...(baseConfig?.paramOverrides ?? {}),
+      ...(customTextConfig?.paramOverrides ?? {}),
+      ...legacySplit.builtIn
+    };
+    const combinedCustom = {
+      ...(baseConfig?.customParamOverrides ?? {}),
+      ...(customTextConfig?.customParamOverrides ?? {}),
+      ...legacySplit.custom
+    };
+
+    return {
+      id: baseConfig?.id ?? provider,
+      name: customTextConfig?.name ?? customLegacyConfig?.name ?? baseConfig?.name ?? providerMeta.name,
+      enabled: baseConfig?.enabled ?? (customTextConfig?.enabled ?? true),
+      providerMeta,
+      modelMeta,
+      connectionConfig,
+      paramOverrides: combinedBuiltIn,
+      customParamOverrides: combinedCustom
+    };
   }
 
-  /**
-   * 构建Gemini生成配置
-   * 
-   * 注意：此方法假设传入的 llmParams 已经通过 ModelManager.validateConfig() 
-   * 中的 validateLLMParams 验证，确保安全性
-   */
-  private buildGeminiGenerationConfig(llmParams: Record<string, any> = {}): any {
-    const {
-      temperature,
-      maxOutputTokens,
-      topP,
-      topK,
-      candidateCount,
-      stopSequences,
-      ...otherParams
-    } = llmParams;
-
-    const generationConfig: any = {};
-    
-    // 添加已知参数
-    if (temperature !== undefined) {
-      generationConfig.temperature = temperature;
-    }
-    if (maxOutputTokens !== undefined) {
-      generationConfig.maxOutputTokens = maxOutputTokens;
-    }
-    if (topP !== undefined) {
-      generationConfig.topP = topP;
-    }
-    if (topK !== undefined) {
-      generationConfig.topK = topK;
-    }
-    if (candidateCount !== undefined) {
-      generationConfig.candidateCount = candidateCount;
-    }
-    if (stopSequences !== undefined && Array.isArray(stopSequences)) {
-      generationConfig.stopSequences = stopSequences;
-    }
-
-    // 添加其他参数 (已在上层验证过安全性)
-    // 排除一些明显不属于 Gemini generationConfig 的参数
-    for (const [key, value] of Object.entries(otherParams)) {
-      if (!['timeout', 'model', 'messages', 'stream'].includes(key)) {
-        generationConfig[key] = value;
-      }
-    }
-
-    return generationConfig;
-  }
 }
 
 /**
@@ -874,11 +507,38 @@ export class LLMService implements ILLMService {
  * @param modelManager 模型管理器实例
  * @returns LLM服务实例
  */
-export function createLLMService(modelManager: ModelManager): ILLMService {
+export function createLLMService(modelManager: ModelManager, registry?: ITextAdapterRegistry): ILLMService {
   // 在Electron环境中，返回代理实例
   if (isRunningInElectron()) {
     console.log('[LLM Service Factory] Electron environment detected, using proxy.');
     return new ElectronLLMProxy();
   }
-  return new LLMService(modelManager);
-} 
+
+  // 返回注入了 Registry 的 LLMService 实例
+  return new LLMService(modelManager, registry);
+}
+
+type LegacyLike = Partial<ModelConfig> & Record<string, unknown>
+
+/**
+ * 辅助方法: 判断是否为TextModelConfig结构
+ */
+function isTextConfigLike(config?: Partial<TextModelConfig> | Partial<ModelConfig>): config is Partial<TextModelConfig> {
+  return !!config && typeof config === 'object' && 'providerMeta' in config;
+}
+
+/**
+ * 辅助方法: 判断是否为传统ModelConfig结构
+ */
+function isLegacyConfigLike(config?: Partial<TextModelConfig> | Partial<ModelConfig>): config is LegacyLike {
+  return !!config && typeof config === 'object' && (
+    'provider' in config || 'defaultModel' in config || 'baseURL' in config
+  );
+}
+
+function normalizeLegacyProviderId(provider?: string): string | undefined {
+  if (!provider) {
+    return undefined;
+  }
+  return provider === 'custom' ? 'openai-compatible' : provider;
+}

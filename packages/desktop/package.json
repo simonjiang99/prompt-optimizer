@@ -1,6 +1,6 @@
 {
   "name": "@prompt-optimizer/desktop",
-  "version": "1.4.2",
+  "version": "2.19.4",
   "description": "Desktop application for Prompt Optimizer",
   "main": "main.js",
   "repository": {
@@ -9,34 +9,45 @@
   },
   "scripts": {
     "build": "pnpm run build:web && pnpm run package",
+    "build:ci": "pnpm run build:web && pnpm run package:ci",
     "build:web": "cd ../web && cross-env ELECTRON_BUILD=true vite build --base=./ && node -e \"const fs=require('fs'),path=require('path'); const src='dist',dest='../desktop/web-dist'; if(fs.existsSync(dest)) fs.rmSync(dest,{recursive:true}); fs.cpSync(src,dest,{recursive:true}); console.log('Web files copied to desktop/web-dist');\"",
     "package": "electron-builder",
+    "package:ci": "electron-builder --publish never",
     "dev": "cross-env NODE_ENV=development electron .",
+    "test": "node --test config/*.test.js",
     "logs:view": "node -e \"const path=require('path');const os=require('os');const {execSync}=require('child_process');const logDir=path.join(os.homedir(),'AppData','Roaming','PromptOptimizer','logs');console.log('日志目录:',logDir);try{execSync('explorer '+logDir);}catch(e){console.log('请手动打开:',logDir);}\"",
     "logs:clean": "node -e \"const fs=require('fs');const path=require('path');const os=require('os');const logDir=path.join(os.homedir(),'AppData','Roaming','PromptOptimizer','logs');if(fs.existsSync(logDir)){fs.rmSync(logDir,{recursive:true});console.log('日志已清理');}else{console.log('日志目录不存在');}\""
   },
   "devDependencies": {
-    "cross-env": "^7.0.3",
-    "electron": "^37.1.0",
-    "electron-builder": "^24.0.0"
+    "cross-env": "^10.1.0",
+    "electron": "^44.9.3",
+    "electron-builder": "^26.16.1"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1129.0",
     "@prompt-optimizer/core": "workspace:*",
-    "dotenv": "^16.0.0",
-    "electron-log": "^5.4.1",
-    "electron-updater": "6.3.9",
-    "node-fetch": "^2.7.0"
+    "dotenv": "^17.3.1",
+    "electron-log": "^5.4.3",
+    "electron-updater": "6.8.9",
+    "jose": "6.2.12",
+    "proper-lockfile": "4.1.2",
+    "undici": "^7.30.1",
+    "webdav": "^5.10.0"
   },
   "build": {
     "appId": "com.promptoptimizer.desktop",
     "productName": "PromptOptimizer",
+    "executableName": "PromptOptimizer",
     "directories": {
       "output": "dist"
     },
     "files": [
       "main.js",
+      "stream-runtime.js",
       "preload.js",
+      "remote-storage.js",
       "config/**/*",
+      "icons/**/*",
       "web-dist/**/*",
       "node_modules/**/*"
     ],
@@ -48,16 +59,40 @@
     },
     "win": {
       "target": [
-        "nsis",
-        "zip"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
       ],
       "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
       "icon": "icons/app-icon.ico"
     },
     "mac": {
       "target": [
-        "dmg",
-        "zip"
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
       ],
       "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
       "icon": "icons/app-icon.icns"
@@ -72,7 +107,9 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "buildUniversalInstaller": false,
+      "include": "nsis/installer.nsh"
     }
   },
   "keywords": [
@@ -81,5 +118,5 @@
     "optimizer"
   ],
   "author": "https://github.com/linshenkx",
-  "license": "MIT"
+  "license": "AGPL-3.0-only"
 }

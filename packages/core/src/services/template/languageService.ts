@@ -1,6 +1,7 @@
 
 import { IPreferenceService } from '../preference/types';
 import { UI_SETTINGS_KEYS } from '../../constants/storage-keys';
+import { TemplateValidationError } from './errors';
 
 /**
  * Supported built-in template languages
@@ -74,6 +75,12 @@ export class TemplateLanguageService implements ITemplateLanguageService {
    * Get current language
    */
   async getCurrentLanguage(): Promise<BuiltinTemplateLanguage> {
+    try {
+      const language = await this.preferenceService.get(UI_SETTINGS_KEYS.BUILTIN_TEMPLATE_LANGUAGE, this.currentLanguage);
+      if (this.SUPPORTED_LANGUAGES.includes(language)) this.currentLanguage = language;
+    } catch {
+      // Keep serving built-in templates with the last known language if preferences are unavailable.
+    }
     return this.currentLanguage;
   }
 
@@ -82,7 +89,7 @@ export class TemplateLanguageService implements ITemplateLanguageService {
    */
   async setLanguage(language: BuiltinTemplateLanguage): Promise<void> {
     if (!(await this.isValidLanguage(language))) {
-      throw new Error(`Unsupported language: ${language}`);
+      throw new TemplateValidationError(`Unsupported language: ${language}`);
     }
 
     this.currentLanguage = language;

@@ -1,6 +1,10 @@
-# MCP 服务器用户指南
+# 旧版 Docker MCP 使用指南（仅保留兼容）
 
-Prompt Optimizer 支持 Model Context Protocol (MCP) 协议，可以与 Claude Desktop 等支持 MCP 的 AI 应用集成。
+> **提示**：本文档对应早期 Docker 镜像内置的 Streamable HTTP `/mcp`（仅包含 3 个基础优化工具），现已停止新增功能、仅保留向后兼容。
+>
+> 新接入请直接使用**新版 MCP（`@prompt-optimizer/mcp-server`）**，可直接复用你已有的桌面版或网页版模型、收藏与历史记录：👉 **[新版 MCP 集成指南](https://docs.always200.com/user/mcp-server/)**。
+
+Prompt Optimizer 的 Docker 镜像仍保留 `/mcp` 服务以兼容已有部署。客户端通过 Streamable HTTP 连接，模型由容器环境变量配置。
 
 ## 🎯 功能特性
 
@@ -10,9 +14,9 @@ Prompt Optimizer 支持 Model Context Protocol (MCP) 协议，可以与 Claude D
 
 ## 🚀 快速开始
 
-### Docker 部署（推荐）
+### 启动容器
 
-Docker 是最简单的部署方式，Web 界面和 MCP 服务器会同时启动：
+以下命令同时启动 Web 界面和 MCP 服务。
 
 ```bash
 # 基本部署
@@ -27,27 +31,6 @@ docker run -d -p 8081:80 \
 # MCP 服务器：http://localhost:8081/mcp
 ```
 
-### 开发者本地部署
-
-> **注意**：此方式仅适用于开发者进行开发和调试，普通用户建议使用 Docker 部署。
-
-```bash
-# 1. 克隆项目
-git clone https://github.com/your-repo/prompt-optimizer.git
-cd prompt-optimizer
-
-# 2. 安装依赖
-pnpm install
-
-# 3. 配置环境变量（复制并编辑 .env.local）
-cp env.local.example .env.local
-
-# 4. 启动 MCP 服务器
-pnpm mcp:dev
-```
-
-服务器将在 `http://localhost:3000/mcp` 启动。开发者可以查看 [开发者文档](../../packages/mcp-server/README.md) 获取更多开发相关信息。
-
 ## ⚙️ 环境变量配置
 
 ### API 密钥配置
@@ -59,6 +42,7 @@ pnpm mcp:dev
 VITE_OPENAI_API_KEY=your-openai-key
 VITE_GEMINI_API_KEY=your-gemini-key
 VITE_DEEPSEEK_API_KEY=your-deepseek-key
+VITE_GROK_API_KEY=your-xai-key
 VITE_SILICONFLOW_API_KEY=your-siliconflow-key
 VITE_ZHIPU_API_KEY=your-zhipu-key
 
@@ -72,7 +56,7 @@ VITE_CUSTOM_API_MODEL=qwen2.5:0.5b
 
 ```bash
 # 首选模型提供商（当配置了多个 API 密钥时）
-# 可选值：openai, gemini, deepseek, siliconflow, zhipu, custom
+# 可选值：openai, gemini, anthropic, deepseek, grok, siliconflow, zhipu, dashscope, openrouter, modelscope, custom
 MCP_DEFAULT_MODEL_PROVIDER=openai
 
 # 日志级别（可选，默认 debug）
@@ -89,42 +73,7 @@ MCP_DEFAULT_LANGUAGE=zh
 
 ## 🔗 客户端连接
 
-### Claude Desktop 集成
-
-#### 1. 找到配置目录
-
-- **Windows**: `%APPDATA%\Claude\services`
-- **macOS**: `~/Library/Application Support/Claude/services`
-- **Linux**: `~/.config/Claude/services`
-
-#### 2. 编辑配置文件
-
-创建或编辑 `services.json` 文件：
-
-```json
-{
-  "services": [
-    {
-      "name": "Prompt Optimizer",
-      "url": "http://localhost:8081/mcp"
-    }
-  ]
-}
-```
-
-> **注意**：如果你使用的是开发者本地部署（端口 3000），请将 URL 改为 `http://localhost:3000/mcp`。
-
-
-
-### 其他 MCP 客户端
-
-MCP 服务器支持标准的 MCP 协议，可以被任何兼容的客户端使用：
-
-- **连接地址**：
-  - Docker 部署：`http://localhost:8081/mcp`
-  - 本地部署：`http://localhost:3000/mcp`
-- **协议**：HTTP Streamable
-- **传输方式**：HTTP 或 stdio
+在支持 Streamable HTTP 的客户端添加服务地址。按上例在本机部署时，填 `http://localhost:8081/mcp`。远程部署时，填写客户端可访问的 HTTPS 地址并保留 `/mcp` 路径。使用 Claude 远程连接器可参阅[官方配置说明](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)。
 
 ## 🧪 测试与验证
 
@@ -133,16 +82,12 @@ MCP 服务器支持标准的 MCP 协议，可以被任何兼容的客户端使�
 MCP Inspector 是官方提供的测试工具：
 
 ```bash
-# 1. 启动 MCP 服务器
-pnpm mcp:dev
-
-# 2. 在另一个终端启动 Inspector
 npx @modelcontextprotocol/inspector
 ```
 
 在 Inspector Web UI 中：
 1. 选择传输方式：`Streamable HTTP`
-2. 服务器 URL：`http://localhost:3000/mcp`
+2. 服务器 URL：`http://localhost:8081/mcp`
 3. 点击 "Connect" 连接服务器
 4. 测试可用的工具
 
@@ -153,15 +98,7 @@ npx @modelcontextprotocol/inspector
 #### 1. 服务器启动失败
 
 **错误**: `Error: listen EADDRINUSE: address already in use`
-**解决**: 端口被占用，更改端口或停止占用进程
-
-```bash
-# 查看端口占用
-netstat -ano | findstr :3000
-
-# 更改端口
-MCP_HTTP_PORT=3001 pnpm mcp:dev
-```
+如果宿主机的 8081 端口已被占用，使用其他端口映射，例如 `-p 8082:80`，并把客户端地址改为 `http://localhost:8082/mcp`。
 
 #### 2. API 密钥无效
 
@@ -183,30 +120,32 @@ echo $VITE_OPENAI_API_KEY
 MCP_DEFAULT_MODEL_PROVIDER=openai  # 不是 OpenAI
 ```
 
-#### 4. Claude Desktop 连接失败
+#### 4. Docker 部署时 401 认证错误
 
-**解决步骤**：
-1. 确认 MCP 服务器正在运行
-2. 检查 URL 是否正确
-3. 确认防火墙设置
-4. 查看 Claude Desktop 日志
+**问题**: 使用 Docker 部署并启用了 `ACCESS_PASSWORD` 后，MCP Inspector 连接失败，返回 401 错误
+
+**原因**: Docker 部署启用密码保护后，Nginx 会对所有路由启用 Basic 认证，包括 `/mcp` 路由
+
+**解决方案**:
+- **已修复（v1.4.0+）**：`/mcp` 路由已配置为绕过 Basic 认证
+- **旧版本临时方案**：
+  1. 不设置 `ACCESS_PASSWORD` 环境变量
+  2. 或使用网络隔离（如仅在内网使用）
+  3. 或直接暴露 3000 端口：`docker run -p 3000:3000 ...`
+
+**技术说明**:
+- MCP 协议本身不支持 HTTP Basic 认证
+- 新版本在 `docker/nginx.conf` 中为 `/mcp` 路由添加了 `auth_basic off;`
+- Web 应用访问仍然受密码保护
 
 ### 日志调试
 
-启用详细日志：
-
-```bash
-# 开发环境
-MCP_LOG_LEVEL=debug pnpm mcp:dev
-
-# Docker 环境
-docker run -e MCP_LOG_LEVEL=debug ...
-```
+使用 `docker logs prompt-optimizer` 查看容器启动日志。
 
 ## 📚 更多资源
 
 - [MCP 官方文档](https://modelcontextprotocol.io)
-- [开发者文档](../../packages/mcp-server/README.md)
+- [Docker MCP 部署说明](../deployment/docker-mcp-integration.md)
 - [项目主页](../../README.md)
 
 ## 🆘 获取帮助

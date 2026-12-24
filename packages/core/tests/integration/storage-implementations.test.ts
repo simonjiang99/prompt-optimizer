@@ -10,6 +10,8 @@ import { createTemplateLanguageService } from '../../src/services/template/langu
 import { createModelManager } from '../../src/services/model/manager';
 import { IStorageProvider } from '../../src/services/storage/types';
 import { PromptRecord } from '../../src/services/history/types';
+import { TextModelConfig } from '../../src/services/model/types';
+import { TextAdapterRegistry } from '../../src/services/llm/adapters/registry';
 import { v4 as uuidv4 } from 'uuid';
 import {createPreferenceService} from "../../src";
 
@@ -309,13 +311,20 @@ describe('存储实现通用测试', () => {
           // 并发添加记录
           await Promise.all(records.map(record => historyManager.addRecord(record)));
 
-          // 验证所有记录都已添加
+          // 验证所有记录都已添加（并发写入顺序不保证，按集合校验）
           const allRecords = await historyManager.getRecords();
           expect(allRecords).toHaveLength(5);
+          expect(new Set(allRecords.map(record => record.id))).toEqual(
+            new Set(records.map(record => record.id))
+          );
 
-          // 验证记录按时间戳排序（最新的在前）
-          for (let i = 0; i < allRecords.length - 1; i++) {
-            expect(allRecords[i].timestamp).toBeGreaterThanOrEqual(allRecords[i + 1].timestamp);
+          // 验证 getAllChains 按时间戳降序返回（最新的在前）
+          const allChains = await historyManager.getAllChains();
+          expect(allChains).toHaveLength(5);
+          for (let i = 0; i < allChains.length - 1; i++) {
+            expect(allChains[i].currentRecord.timestamp).toBeGreaterThanOrEqual(
+              allChains[i + 1].currentRecord.timestamp
+            );
           }
         });
       });
@@ -396,42 +405,53 @@ describe('存储实现通用测试', () => {
         });
 
         it('应该能够添加和获取模型配置', async () => {
-          const config = {
+          const registry = new TextAdapterRegistry();
+          const adapter = registry.getAdapter('openai');
+          const config: TextModelConfig = {
+            id: 'test-model',
             name: 'Test Model',
-            baseURL: 'https://api.test.com',
-            models: ['test-model-1'],
-            defaultModel: 'test-model-1',
             enabled: false,
-            provider: 'test'
+            providerMeta: adapter.getProvider(),
+            modelMeta: adapter.buildDefaultModel('test-model-1'),
+            connectionConfig: {
+              apiKey: 'test-api-key',
+              baseURL: 'https://api.test.com'
+            },
+            paramOverrides: {}
           };
 
           await modelManager.addModel('test-model', config);
           const retrieved = await modelManager.getModel('test-model');
 
           expect(retrieved?.name).toBe('Test Model');
-          expect(retrieved?.baseURL).toBe('https://api.test.com');
+          expect(retrieved?.connectionConfig.baseURL).toBe('https://api.test.com');
         });
 
         it('应该能够启用和禁用模型', async () => {
-          const config = {
+          const registry = new TextAdapterRegistry();
+          const adapter = registry.getAdapter('openai');
+          const config: TextModelConfig = {
+            id: 'test-model',
             name: 'Test Model',
-            baseURL: 'https://api.test.com',
-            models: ['test-model-1'],
-            defaultModel: 'test-model-1',
             enabled: false,
-            provider: 'test',
-            apiKey: 'test-api-key'
+            providerMeta: adapter.getProvider(),
+            modelMeta: adapter.buildDefaultModel('test-model-1'),
+            connectionConfig: {
+              apiKey: 'test-api-key',
+              baseURL: 'https://api.test.com'
+            },
+            paramOverrides: {}
           };
 
           await modelManager.addModel('test-model', config);
           await modelManager.enableModel('test-model');
 
           const enabledModels = await modelManager.getEnabledModels();
-          expect(enabledModels.some(m => m.key === 'test-model')).toBe(true);
+          expect(enabledModels.some(m => m.id === 'test-model')).toBe(true);
 
           await modelManager.disableModel('test-model');
           const disabledModels = await modelManager.getEnabledModels();
-          expect(disabledModels.some(m => m.key === 'test-model')).toBe(false);
+          expect(disabledModels.some(m => m.id === 'test-model')).toBe(false);
         });
       });
     });

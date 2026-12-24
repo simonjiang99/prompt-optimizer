@@ -1,11 +1,12 @@
-import { ITemplateManager, Template } from './types';
+import { ITemplateManager, Template, TemplateType, templateSchema } from './types';
 import { IStorageProvider } from '../storage/types';
 import { StaticLoader } from './static-loader';
-import { TemplateError, TemplateValidationError } from './errors';
-import { templateSchema } from './types';
+import { TemplateError, TemplateValidationError, TemplateStorageError } from './errors';
 import { BuiltinTemplateLanguage, ITemplateLanguageService } from './languageService';
 import { CORE_SERVICE_KEYS } from '../../constants/storage-keys';
 import { ImportExportError } from '../../interfaces/import-export';
+import { IMPORT_EXPORT_ERROR_CODES, TEMPLATE_ERROR_CODES } from '../../constants/error-codes';
+import { stripErrorCodeMarkers } from '../../utils/error';
 
 
 
@@ -28,9 +29,7 @@ export class TemplateManager implements ITemplateManager {
       const errorDetails = result.error.issues.map(issue => 
         `${issue.path.join('.')}: ${issue.message}`
       ).join(', ');
-      throw new TemplateValidationError(
-        'Template validation failed: ' + errorDetails
-      );
+      throw new TemplateValidationError('Template validation failed: ' + errorDetails);
     }
   }
 
@@ -40,7 +39,7 @@ export class TemplateManager implements ITemplateManager {
    */
   private validateTemplateId(id: string | null | undefined): void {
     if (!id) {
-      throw new TemplateError('Invalid template ID');
+      throw new TemplateValidationError('Invalid template ID');
     }
     
     // Minimum 3 characters, only letters, numbers, and hyphens
@@ -72,7 +71,7 @@ export class TemplateManager implements ITemplateManager {
       return userTemplate;
     }
     
-    throw new TemplateError(`Template ${id} not found`);
+    throw new TemplateError(TEMPLATE_ERROR_CODES.NOT_FOUND, undefined, { context: id! });
   }
 
   /**
@@ -85,13 +84,13 @@ export class TemplateManager implements ITemplateManager {
 
     // Don't allow saving built-in templates
     if (template.isBuiltin) {
-      throw new TemplateError('Cannot save built-in template');
+      throw new TemplateValidationError('Cannot save built-in template');
     }
 
     // Check if template ID conflicts with built-in templates
     const builtinTemplates = await this.getBuiltinTemplates();
     if (builtinTemplates[template.id]) {
-      throw new TemplateError(`Cannot overwrite built-in template: ${template.id}`);
+      throw new TemplateValidationError(`Cannot overwrite built-in template: ${template.id}`);
     }
 
     // Set template as non-built-in
@@ -100,19 +99,12 @@ export class TemplateManager implements ITemplateManager {
     // Set timestamp
     template.metadata.lastModified = Date.now();
 
-    // Get current user templates
-    const userTemplates = await this.getUserTemplates();
-    
-    // Update or add the template
-    const existingIndex = userTemplates.findIndex(t => t.id === template.id);
-    if (existingIndex >= 0) {
-      userTemplates[existingIndex] = template;
-    } else {
-      userTemplates.push(template);
-    }
-    
-    // Save to storage
-    await this.persistUserTemplates(userTemplates);
+    await this.updateUserTemplates(userTemplates => {
+      const existingIndex = userTemplates.findIndex(t => t.id === template.id);
+      if (existingIndex >= 0) userTemplates[existingIndex] = template;
+      else userTemplates.push(template);
+      return userTemplates;
+    });
   }
 
   /**
@@ -125,17 +117,10 @@ export class TemplateManager implements ITemplateManager {
     // Check if template is built-in
     const builtinTemplates = await this.getBuiltinTemplates();
     if (builtinTemplates[id]) {
-      throw new TemplateError(`Cannot delete built-in template: ${id}`);
+      throw new TemplateValidationError(`Cannot delete built-in template: ${id}`);
     }
     
-    // Get current user templates
-    const userTemplates = await this.getUserTemplates();
-    
-    // Remove the template
-    const filteredTemplates = userTemplates.filter(t => t.id !== id);
-    
-    // Save to storage
-    await this.persistUserTemplates(filteredTemplates);
+    await this.updateUserTemplates(templates => templates.filter(t => t.id !== id));
   }
 
   /**
@@ -163,7 +148,7 @@ export class TemplateManager implements ITemplateManager {
       if (!a.isBuiltin && !b.isBuiltin) {
         const timeA = a.metadata.lastModified || 0;
         const timeB = b.metadata.lastModified || 0;
-        return timeB - timeA;
+        return (timeB - timeA) || a.id.localeCompare(b.id);
       }
 
       return 0;
@@ -198,7 +183,9 @@ export class TemplateManager implements ITemplateManager {
       if (error instanceof TemplateError || error instanceof TemplateValidationError) {
         throw error;
       }
-      throw new TemplateError(`Failed to import template: ${error instanceof Error ? error.message : String(error)}`);
+      throw new TemplateStorageError(
+        `Failed to import template: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -237,7 +224,9 @@ export class TemplateManager implements ITemplateManager {
         isBuiltin: false
       }));
     } catch (error) {
-      throw new TemplateError(`Failed to load user templates: ${error instanceof Error ? error.message : String(error)}`);
+      throw new TemplateStorageError(
+        `Failed to load user templates: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -251,7 +240,21 @@ export class TemplateManager implements ITemplateManager {
         JSON.stringify(templates)
       );
     } catch (error) {
-      throw new TemplateError(`Failed to save user templates: ${error instanceof Error ? error.message : String(error)}`);
+      throw new TemplateStorageError(
+        `Failed to save user templates: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async updateUserTemplates(modifier: (templates: Template[]) => Template[]): Promise<void> {
+    try {
+      await this.storageProvider.updateData<Template[]>(CORE_SERVICE_KEYS.USER_TEMPLATES, current =>
+        modifier((current ?? []).map(template => ({ ...template, isBuiltin: false })))
+      );
+    } catch (error) {
+      throw new TemplateStorageError(
+        `Failed to save user templates: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -266,15 +269,15 @@ export class TemplateManager implements ITemplateManager {
       case 'zh-CN':
         return this.staticLoader.getDefaultTemplates();
       default:
-        console.warn(`Unsupported language: ${language}, falling back to Chinese templates`);
-        return this.staticLoader.getDefaultTemplates();
+        console.warn(`Unsupported language: ${language}, falling back to English templates`);
+        return this.staticLoader.getDefaultTemplatesEn();
     }
   }
 
   /**
    * List templates by type
    */
-  async listTemplatesByType(type: 'optimize' | 'userOptimize' | 'iterate'): Promise<Template[]> {
+  async listTemplatesByType(type: TemplateType): Promise<Template[]> {
     try {
       const templates = await this.listTemplates();
       return templates.filter(
@@ -321,91 +324,120 @@ export class TemplateManager implements ITemplateManager {
       throw new ImportExportError(
         'Failed to export template data',
         await this.getDataType(),
-        error as Error
+        error as Error,
+        IMPORT_EXPORT_ERROR_CODES.EXPORT_FAILED,
       );
     }
+  }
+
+  /**
+   * Normalize and validate a template from imported data.
+   */
+  private normalizeImportedTemplate(
+    item: unknown,
+    builtinTemplateIds: ReadonlySet<string> = new Set<string>()
+  ): Template {
+    if (typeof item !== 'object' || item === null) {
+      throw new TemplateValidationError('Template must be an object');
+    }
+
+    const template = item as Partial<Template>;
+    if (typeof template.id !== 'string' || typeof template.name !== 'string') {
+      throw new TemplateValidationError('Template id and name must be strings');
+    }
+
+    // Reject corrupt shapes before applying defaults to legacy metadata.
+    const rawMetadata = template.metadata;
+    if (
+      rawMetadata !== undefined &&
+      (typeof rawMetadata !== 'object' || rawMetadata === null || Array.isArray(rawMetadata))
+    ) {
+      throw new TemplateValidationError('Template metadata must be a non-array object when present');
+    }
+    const metadata: Partial<Template['metadata']> = rawMetadata ?? {};
+
+    let finalTemplateId = template.id;
+    let finalTemplateName = template.name;
+
+    if (builtinTemplateIds.has(finalTemplateId)) {
+      const timestamp = Date.now();
+      const random = Math.random().toString(36).substring(2, 8);
+      finalTemplateId = `user-${finalTemplateId}-${timestamp}-${random}`;
+      finalTemplateName = `${finalTemplateName} (Imported copy)`;
+      console.warn(`Detected conflict with built-in template ID: ${template.id}, renamed to: ${finalTemplateId}`);
+    }
+
+    const userTemplate: Template = {
+      ...template,
+      id: finalTemplateId,
+      name: finalTemplateName,
+      isBuiltin: false,
+      metadata: {
+        version: metadata.version ?? '1.0.0',
+        lastModified: Date.now(),
+        templateType: metadata.templateType ?? 'optimize',
+        author: metadata.author ?? 'User',
+        ...(metadata.description !== undefined && { description: metadata.description }),
+        ...(metadata.language !== undefined && { language: metadata.language })
+      }
+    } as Template;
+
+    this.validateTemplateSchema(userTemplate);
+    this.validateTemplateId(userTemplate.id);
+    return userTemplate;
   }
 
   /**
    * 导入用户模板
    */
   async importData(data: any): Promise<void> {
-    // 基本格式验证：必须是数组
     if (!Array.isArray(data)) {
-      throw new Error('Invalid template data format: data must be an array of template objects');
+      throw new ImportExportError(
+        'Invalid template data format: data must be an array of template objects',
+        await this.getDataType(),
+        undefined,
+        IMPORT_EXPORT_ERROR_CODES.VALIDATION_ERROR,
+      );
     }
 
-    const templates = data as Template[];
-
-    // Get existing user templates to clean up (替换模式)
     const existingTemplates = await this.listTemplates();
-    const userTemplateIds = existingTemplates
-      .filter(template => !template.isBuiltin)
-      .map(template => template.id);
+    const builtinTemplateIds = new Set(
+      existingTemplates
+        .filter(template => template.isBuiltin)
+        .map(template => template.id)
+    );
+    const importedTemplates: Template[] = [];
 
-    // Delete all existing user templates
-    for (const id of userTemplateIds) {
+    // Validate and normalize the complete replacement before mutating storage.
+    // This prevents malformed backups from deleting existing user templates.
+    for (const [index, item] of data.entries()) {
       try {
-        await this.deleteTemplate(id);
+        const userTemplate = this.normalizeImportedTemplate(item, builtinTemplateIds);
+
+        // Match saveTemplate's duplicate-ID behavior: the last entry wins.
+        const duplicateIndex = importedTemplates.findIndex(
+          importedTemplate => importedTemplate.id === userTemplate.id
+        );
+        if (duplicateIndex >= 0) {
+          importedTemplates[duplicateIndex] = userTemplate;
+        } else {
+          importedTemplates.push(userTemplate);
+        }
       } catch (error) {
-        console.warn(`Failed to delete template ${id}:`, error);
+        const message = stripErrorCodeMarkers(
+          error instanceof Error ? error.message : String(error)
+        );
+        throw new ImportExportError(
+          `Invalid template data at index ${index}: ${message}`,
+          await this.getDataType(),
+          error as Error,
+          IMPORT_EXPORT_ERROR_CODES.VALIDATION_ERROR,
+        );
       }
     }
 
-    const failedTemplates: { template: Template; error: Error }[] = [];
-
-    // Import each template individually, capturing failures
-    for (const template of templates) {
-      try {
-        // 使用 validateData 验证单个模板
-        if (!this.validateSingleTemplate(template)) {
-          console.warn(`Skipping invalid template configuration:`, template);
-          failedTemplates.push({ template, error: new Error('Invalid template configuration') });
-          continue;
-        }
-
-        // 检查是否与内置模板ID冲突
-        const builtinTemplate = existingTemplates.find(t => t.id === template.id && t.isBuiltin);
-        let finalTemplateId = template.id;
-        let finalTemplateName = template.name;
-
-        if (builtinTemplate) {
-          // 为冲突的模板生成新的ID和名称
-          const timestamp = Date.now();
-          const random = Math.random().toString(36).substr(2, 6);
-          finalTemplateId = `user-${template.id}-${timestamp}-${random}`;
-          finalTemplateName = `${template.name} (导入副本)`;
-          console.warn(`Detected conflict with built-in template ID: ${template.id}, renamed to: ${finalTemplateId}`);
-        }
-
-        // 确保导入的模板标记为用户模板，并为缺失字段提供默认值
-        const userTemplate: Template = {
-          ...template,
-          id: finalTemplateId,
-          name: finalTemplateName,
-          isBuiltin: false,
-          metadata: {
-            version: template.metadata?.version || '1.0.0',
-            lastModified: Date.now(), // 更新为当前时间
-            templateType: template.metadata?.templateType || 'optimize', // 为旧版本数据提供默认类型
-            author: template.metadata?.author || 'User', // 导入的模板标记为用户创建
-            ...(template.metadata?.description && { description: template.metadata.description }),
-            ...(template.metadata?.language && { language: template.metadata.language }) // 只在原本有language字段时才保留
-          }
-        };
-
-        await this.saveTemplate(userTemplate);
-        console.log(`Imported template: ${finalTemplateId} (${finalTemplateName})`);
-      } catch (error) {
-        console.warn('Failed to import template:', error);
-        failedTemplates.push({ template, error: error as Error });
-      }
-    }
-
-    if (failedTemplates.length > 0) {
-      console.warn(`Failed to import ${failedTemplates.length} templates`);
-      // 不抛出错误，允许部分成功的导入
-    }
+    // User templates are stored under one key, so replace them in one write.
+    await this.persistUserTemplates(importedTemplates);
   }
 
   /**
@@ -430,14 +462,12 @@ export class TemplateManager implements ITemplateManager {
    * 验证单个模板配置
    */
   private validateSingleTemplate(item: any): boolean {
-    return typeof item === 'object' &&
-      item !== null &&
-      typeof item.id === 'string' &&
-      typeof item.name === 'string' &&
-      typeof item.content === 'string' &&
-      typeof item.isBuiltin === 'boolean' &&
-      typeof item.metadata === 'object' &&
-      item.metadata !== null;
+    try {
+      this.normalizeImportedTemplate(item);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 

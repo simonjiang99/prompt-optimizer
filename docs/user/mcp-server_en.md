@@ -1,6 +1,10 @@
-# MCP Server User Guide
+# Legacy Docker MCP Server Guide (Compatibility Only)
 
-Prompt Optimizer supports the Model Context Protocol (MCP), enabling integration with AI applications that support MCP such as Claude Desktop.
+> **Notice**: This document covers the legacy Streamable HTTP `/mcp` endpoint bundled in the Docker image (3 static optimization tools only). It no longer receives new features and is kept for backwards compatibility only.
+>
+> For new setups, use the **redesigned MCP server (`@prompt-optimizer/mcp-server`)**, which reuses your existing desktop or web models, favorites, and history directly: 👉 **[MCP Integration Guide](https://docs.always200.com/en/user/mcp-server/)**.
+
+The Prompt Optimizer Docker image still serves `/mcp` for existing deployments. Clients connect using Streamable HTTP, and model credentials are configured via container environment variables.
 
 ## 🎯 Features
 
@@ -10,9 +14,9 @@ Prompt Optimizer supports the Model Context Protocol (MCP), enabling integration
 
 ## 🚀 Quick Start
 
-### Docker Deployment (Recommended)
+### Start the container
 
-Docker is the simplest deployment method, with both Web interface and MCP server starting together:
+This command starts the web interface and the MCP service.
 
 ```bash
 # Basic deployment
@@ -27,27 +31,6 @@ docker run -d -p 8081:80 \
 # MCP Server: http://localhost:8081/mcp
 ```
 
-### Developer Local Deployment
-
-> **Note**: This method is only for developers for development and debugging. Regular users should use Docker deployment.
-
-```bash
-# 1. Clone the project
-git clone https://github.com/your-repo/prompt-optimizer.git
-cd prompt-optimizer
-
-# 2. Install dependencies
-pnpm install
-
-# 3. Configure environment variables (copy and edit .env.local)
-cp env.local.example .env.local
-
-# 4. Start MCP server
-pnpm mcp:dev
-```
-
-The server will start at `http://localhost:3000/mcp`. Developers can refer to the [Developer Documentation](../../packages/mcp-server/README.md) for more development-related information.
-
 ## ⚙️ Environment Variable Configuration
 
 ### API Key Configuration
@@ -59,6 +42,7 @@ At least one API key must be configured:
 VITE_OPENAI_API_KEY=your-openai-key
 VITE_GEMINI_API_KEY=your-gemini-key
 VITE_DEEPSEEK_API_KEY=your-deepseek-key
+VITE_GROK_API_KEY=your-xai-key
 VITE_SILICONFLOW_API_KEY=your-siliconflow-key
 VITE_ZHIPU_API_KEY=your-zhipu-key
 
@@ -72,7 +56,7 @@ VITE_CUSTOM_API_MODEL=qwen2.5:0.5b
 
 ```bash
 # Preferred model provider (when multiple API keys are configured)
-# Options: openai, gemini, deepseek, siliconflow, zhipu, custom
+# Options: openai, gemini, anthropic, deepseek, grok, siliconflow, zhipu, dashscope, openrouter, modelscope, custom
 MCP_DEFAULT_MODEL_PROVIDER=openai
 
 # Log level (optional, default: debug)
@@ -89,42 +73,7 @@ MCP_DEFAULT_LANGUAGE=zh
 
 ## 🔗 Client Connections
 
-### Claude Desktop Integration
-
-#### 1. Find Configuration Directory
-
-- **Windows**: `%APPDATA%\Claude\services`
-- **macOS**: `~/Library/Application Support/Claude/services`
-- **Linux**: `~/.config/Claude/services`
-
-#### 2. Edit Configuration File
-
-Create or edit the `services.json` file:
-
-```json
-{
-  "services": [
-    {
-      "name": "Prompt Optimizer",
-      "url": "http://localhost:8081/mcp"
-    }
-  ]
-}
-```
-
-> **Note**: If you are using developer local deployment (port 3000), please change the URL to `http://localhost:3000/mcp`.
-
-
-
-### Other MCP Clients
-
-The MCP server supports the standard MCP protocol and can be used by any compatible client:
-
-- **Connection URLs**:
-  - Docker deployment: `http://localhost:8081/mcp`
-  - Local deployment: `http://localhost:3000/mcp`
-- **Protocol**: HTTP Streamable
-- **Transport**: HTTP or stdio
+In a client that supports Streamable HTTP, enter `http://localhost:8081/mcp` for the local deployment above. For a remote deployment, use its reachable HTTPS URL with the same `/mcp` path. To connect from Claude, see the [remote connector guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
 
 ## 🧪 Testing and Validation
 
@@ -133,16 +82,12 @@ The MCP server supports the standard MCP protocol and can be used by any compati
 MCP Inspector is the official testing tool:
 
 ```bash
-# 1. Start MCP server
-pnpm mcp:dev
-
-# 2. Start Inspector in another terminal
 npx @modelcontextprotocol/inspector
 ```
 
 In the Inspector Web UI:
 1. Select transport method: `Streamable HTTP`
-2. Server URL: `http://localhost:3000/mcp`
+2. Server URL: `http://localhost:8081/mcp`
 3. Click "Connect" to connect to the server
 4. Test available tools
 
@@ -153,15 +98,7 @@ In the Inspector Web UI:
 #### 1. Server Startup Failure
 
 **Error**: `Error: listen EADDRINUSE: address already in use`
-**Solution**: Port is occupied, change port or stop the occupying process
-
-```bash
-# Check port usage
-netstat -ano | findstr :3000
-
-# Change port
-MCP_HTTP_PORT=3001 pnpm mcp:dev
-```
+If host port 8081 is busy, use another mapping such as `-p 8082:80` and set the client URL to `http://localhost:8082/mcp`.
 
 #### 2. Invalid API Key
 
@@ -183,30 +120,32 @@ echo $VITE_OPENAI_API_KEY
 MCP_DEFAULT_MODEL_PROVIDER=openai  # not OpenAI
 ```
 
-#### 4. Claude Desktop Connection Failure
+#### 4. Docker Deployment 401 Authentication Error
 
-**Solution Steps**:
-1. Confirm MCP server is running
-2. Check if URL is correct
-3. Confirm firewall settings
-4. Check Claude Desktop logs
+**Issue**: After enabling `ACCESS_PASSWORD` in Docker deployment, MCP Inspector connection fails with 401 error
 
-### Debug Logging
+**Cause**: When password protection is enabled in Docker deployment, Nginx enables Basic authentication for all routes, including the `/mcp` route
 
-Enable verbose logging:
+**Solutions**:
+- **Fixed (v1.4.0+)**: The `/mcp` route is now configured to bypass Basic authentication
+- **Workarounds for older versions**:
+  1. Don't set the `ACCESS_PASSWORD` environment variable
+  2. Use network isolation (e.g., internal network only)
+  3. Expose port 3000 directly: `docker run -p 3000:3000 ...`
 
-```bash
-# Development environment
-MCP_LOG_LEVEL=debug pnpm mcp:dev
+**Technical Details**:
+- The MCP protocol itself doesn't support HTTP Basic authentication
+- The new version adds `auth_basic off;` for the `/mcp` route in `docker/nginx.conf`
+- Web application access remains password-protected
 
-# Docker environment
-docker run -e MCP_LOG_LEVEL=debug ...
-```
+### Logs
+
+Run `docker logs prompt-optimizer` to read the container startup log.
 
 ## 📚 More Resources
 
 - [MCP Official Documentation](https://modelcontextprotocol.io)
-- [Developer Documentation](../../packages/mcp-server/README.md)
+- [Docker MCP deployment](../deployment/docker-mcp-integration.md)
 - [Project Homepage](../../README.md)
 
 ## 🆘 Getting Help

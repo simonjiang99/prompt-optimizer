@@ -1,17 +1,24 @@
 {
   "name": "@prompt-optimizer/mcp-server",
-  "version": "0.1.0",
-  "description": "MCP (Model Context Protocol) server for prompt-optimizer",
+  "version": "2.19.4",
+  "description": "Optimize, test, and compare prompts with models from your Prompt Optimizer desktop or browser workspace via MCP.",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/product/index.js",
+  "types": "./dist/product/index.d.ts",
   "bin": {
-    "prompt-optimizer-mcp": "./dist/index.js"
+    "prompt-optimizer-product-mcp": "./bin/prompt-optimizer-product-mcp.cjs"
   },
   "scripts": {
-    "build": "tsup src/index.ts src/start.ts --format cjs,esm --dts --clean",
-    "dev": "node -r ./preload-env.js dist/start.js --transport=http",
-    "start": "node -r ./preload-env.cjs dist/start.cjs --transport=http",
+    "build": "tsup src/index.ts --format esm --dts --out-dir dist/product --clean",
+    "build:docker": "tsup src/start.ts --format cjs --out-dir dist/docker --clean",
+    "pack:npm": "node scripts/pack-npm.mjs",
+    "dev": "node bin/prompt-optimizer-product-mcp.cjs",
+    "start": "node bin/prompt-optimizer-product-mcp.cjs",
+    "test:browser": "vitest run --config vitest.browser.config.ts",
+    "test:browser-product": "node tests/browser-product.acceptance.mjs",
+    "test:desktop-readonly": "vitest run --config vitest.desktop-readonly.config.ts",
+    "test:desktop-business": "vitest run --config vitest.desktop-business.config.ts && node --test tests/desktop-business.acceptance.mjs",
+    "test:desktop-stdio": "node --test --test-concurrency=1 tests/desktop-stdio.acceptance.mjs tests/desktop-comparison.acceptance.mjs",
     "test": "vitest run",
     "lint": "eslint src --ext .ts",
     "type-check": "tsc --noEmit"
@@ -24,30 +31,45 @@
     "ai"
   ],
   "author": "Prompt Optimizer Team",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/linshenkx/prompt-optimizer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/linshenkx/prompt-optimizer.git",
+    "directory": "packages/mcp-server"
+  },
+  "bugs": {
+    "url": "https://github.com/linshenkx/prompt-optimizer/issues"
+  },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.16.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@prompt-optimizer/core": "workspace:*",
-    "debug": "^4.4.1",
-    "dotenv": "^16.4.7",
-    "express": "^4.21.2"
+    "debug": "^4.4.3",
+    "dotenv": "^17.3.1",
+    "express": "^5.2.1",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
-    "@types/debug": "^4.1.12",
-    "@types/express": "^4.17.23",
-    "@types/node": "^20.11.0",
-    "@typescript-eslint/eslint-plugin": "^6.21.0",
-    "@typescript-eslint/parser": "^6.21.0",
-    "eslint": "^8.57.0",
-    "tsup": "^8.0.2",
-    "typescript": "^5.3.3",
-    "vitest": "^3.0.2"
+    "@eslint/js": "^10.0.1",
+    "@types/debug": "^4.1.13",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.13.4",
+    "@types/ws": "^8.18.2",
+    "@typescript-eslint/eslint-plugin": "^8.57.2",
+    "@typescript-eslint/parser": "^8.57.2",
+    "esbuild": "0.28.1",
+    "eslint": "^10.1.0",
+    "globals": "^17.4.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=24 <27"
   },
   "files": [
-    "dist",
+    "bin",
+    "dist/product",
     "README.md"
   ]
 }

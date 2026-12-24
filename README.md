@@ -1,313 +1,313 @@
-# Prompt Optimizer (提示词优化器) 🚀
+# Prompt Optimizer 🚀
 
 <div align="center">
 
-[English](README_EN.md) | [中文](README.md)
+English | [中文](README.zh-CN.md)
 
 [![GitHub stars](https://img.shields.io/github/stars/linshenkx/prompt-optimizer)](https://github.com/linshenkx/prompt-optimizer/stargazers)
 ![Chrome Web Store Users](https://img.shields.io/chrome-web-store/users/cakkkhboolfnadechdlgdcnjammejlna?style=flat&label=Chrome%20Users&link=https%3A%2F%2Fchromewebstore.google.com%2Fdetail%2F%25E6%258F%2590%25E7%25A4%25BA%25E8%25AF%258D%25E4%25BC%2598%25E5%258C%2596%25E5%2599%25A8%2Fcakkkhboolfnadechdlgdcnjammejlna)
 
 <a href="https://trendshift.io/repositories/13813" target="_blank"><img src="https://trendshift.io/api/badge/repositories/13813" alt="linshenkx%2Fprompt-optimizer | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Docker Pulls](https://img.shields.io/docker/pulls/linshen/prompt-optimizer)](https://hub.docker.com/r/linshen/prompt-optimizer)
 ![GitHub forks](https://img.shields.io/github/forks/linshenkx/prompt-optimizer?style=flat)
 [![Deploy with Vercel](https://img.shields.io/badge/Vercel-indigo?style=flat&logo=vercel)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Flinshenkx%2Fprompt-optimizer)
 
-[在线体验](https://prompt.always200.com) | [快速开始](#快速开始) | [常见问题](#常见问题) | [Chrome插件](https://chromewebstore.google.com/detail/prompt-optimizer/cakkkhboolfnadechdlgdcnjammejlna)
+[Website](https://always200.com) | [Online Optimizer](https://prompt.always200.com) | [Prompt Garden](https://garden.always200.com) | [Docs](https://docs.always200.com) | [Quick Start](#quick-start) | [Chrome Extension](https://chromewebstore.google.com/detail/prompt-optimizer/cakkkhboolfnadechdlgdcnjammejlna)
 
-[开发文档](dev.md) | [Vercel部署指南](docs/user/deployment/vercel.md) | [MCP部署使用说明](docs/user/mcp-server.md) | [DeepWiki文档](https://deepwiki.com/linshenkx/prompt-optimizer) | [ZRead文档](https://zread.ai/linshenkx/prompt-optimizer)
+[First-time Tutorial](https://docs.always200.com/en/user/quick-start/) | [Development Docs](docs/developer/development.md) | [Vercel Deployment Guide](docs/user/deployment/vercel_en.md) | [Cloudflare Deployment Guide](docs/user/deployment/cloudflare-pages_en.md) | [MCP Guide](https://docs.always200.com/en/user/mcp-server/) | [DeepWiki Docs](https://deepwiki.com/linshenkx/prompt-optimizer) | [ZRead Docs](https://zread.ai/linshenkx/prompt-optimizer)
 
 </div>
 
-## 📖 项目简介
+<details open>
+<summary><b>💖 Special Thanks</b></summary>
+<br>
+<table>
+  <tr>
+    <td width="380" align="center">
+      <a href="https://worldpane.com/?utm_source=github&utm_medium=readme&utm_campaign=prompt-optimizer">
+        <img src="images/other/worldpane-silicon.webp" alt="Worldpane AI Live Wallpaper Demo" width="360" />
+      </a>
+    </td>
+    <td>
+      <p>Special thanks to <a href="https://worldpane.com/?utm_source=github&utm_medium=readme&utm_campaign=prompt-optimizer"><b>Worldpane (AI Live Wallpaper)</b></a> for supporting this project.</p>
+      <p>An interactive desktop wallpaper app for Windows &amp; macOS — click and play with objects right on your desktop, arrange scenes like a mini sandbox, or create your own from prompts, web art, and mini-games (BYOK, local models, or optional Store credits).</p>
+      <p>Dozens of interactive scenes are free to use — try a live demo at <a href="https://worldpane.com/?utm_source=github&utm_medium=readme&utm_campaign=prompt-optimizer"><b>worldpane.com</b></a>.</p>
+    </td>
+  </tr>
+</table>
+</details>
 
-Prompt Optimizer是一个强大的AI提示词优化工具，帮助你编写更好的AI提示词，提升AI输出质量。支持Web应用、桌面应用、Chrome插件和Docker部署四种使用方式。
+## 📖 Project Introduction
 
-### 🎥 功能演示
+Prompt Optimizer is a powerful AI prompt optimization tool that helps you write better AI prompts and improve the quality of AI outputs. It supports four usage methods: web application, desktop application, Chrome extension, and Docker deployment.
 
-<div align="center">
-  <p><b>1. 角色扮演对话：激发小模型潜力</b></p>
-  <p>在追求成本效益的生产或注重隐私的本地化场景中，结构化的提示词能让小模型稳定地进入角色，提供沉浸式、高一致性的角色扮演体验，有效激发其潜力。</p>
-  <img src="images/demo/cat-maid-roleplay.png" alt="猫女仆角色扮演演示" width="85%">
-  <br>
-  <p><b>2. 知识图谱提取：保障生产环境的稳定性</b></p>
-  <p>在需要程序化处理的生产环境中，高质量的提示词能显著降低对模型智能程度的要求，使得更经济的小模型也能稳定输出可靠的指定格式。本工具旨在辅助开发者快速达到此目的，从而加速开发、保障稳定，实现降本增效。</p>
-  <img src="images/demo/knowledge-graph-extractor.png" alt="知识图谱提取演示" width="85%">
-  <br>
-  <p><b>3. 诗歌写作：辅助创意探索与需求定制</b></p>
-  <p>当面对一个强大的AI，我们的目标不只是得到一个“好”答案，而是得到一个“我们想要的”独特答案。本工具能帮助用户将一个模糊的灵感（如“写首诗”）细化为具体的需求（关于什么主题、何种意象、何种情感），辅助您探索、发掘并精确表达自己的创意，与AI共创独一无二的作品。</p>
-  <img src="images/demo/poetry-writing.png" alt="诗歌创作演示" width="85%">
-</div>
+Prompts can start from manual writing, templates, local imports, or sources such as [Prompt Garden](https://garden.always200.com). Prompt Optimizer is where those prompts are optimized, tested, evaluated, and saved as reusable prompt assets.
 
-## ✨ 核心特性
+### 🎥 Feature Demonstration
 
-- 🎯 **智能优化**：一键优化提示词，支持多轮迭代改进，提升AI回复准确度
-- 📝 **双模式优化**：支持系统提示词优化和用户提示词优化，满足不同使用场景
-- 🔄 **对比测试**：支持原始提示词和优化后提示词的实时对比，直观展示优化效果
-- 🤖 **多模型集成**：支持OpenAI、Gemini、DeepSeek、智谱AI、SiliconFlow等主流AI模型
-- 🔒 **安全架构**：纯客户端处理，数据直接与AI服务商交互，不经过中间服务器
-- 📱 **多端支持**：同时提供Web应用、桌面应用、Chrome插件和Docker部署四种使用方式
-- 🔐 **访问控制**：支持密码保护功能，保障部署安全
-- 🧩 **MCP协议支持**：支持Model Context Protocol (MCP) 协议，可与Claude Desktop等MCP兼容应用集成
+https://github.com/user-attachments/assets/add424fc-bcc9-4d6b-8f07-1238f0b39266
 
-## 快速开始
-
-### 1. 使用在线版本（推荐）
-
-直接访问：[https://prompt.always200.com](https://prompt.always200.com)
-
-项目是纯前端项目，所有数据只存储在浏览器本地，不会上传至任何服务器，因此直接使用在线版本也是安全可靠的
-
-### 2. Vercel部署
-方式1：一键部署到自己的Vercel(方便，但后续无法自动更新)：
-   [![部署到 Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Flinshenkx%2Fprompt-optimizer)
-
-方式2: Fork项目后在Vercel中导入（推荐，但需参考部署文档进行手动设置）：
-   - 先Fork项目到自己的GitHub
-   - 然后在Vercel中导入该项目
-   - 可跟踪源项目更新，便于同步最新功能和修复
-- 配置环境变量：
-  - `ACCESS_PASSWORD`：设置访问密码，启用访问限制
-  - `VITE_OPENAI_API_KEY`等：配置各AI服务商的API密钥
-
-更多详细的部署步骤和注意事项，请查看：
-- [Vercel部署指南](docs/user/deployment/vercel.md)
-
-### 3. 下载桌面应用
-从 [GitHub Releases](https://github.com/linshenkx/prompt-optimizer/releases) 下载最新版本。我们为各平台提供**安装程序**和**压缩包**两种格式。
-
-- **安装程序 (推荐)**: 如 `*.exe`, `*.dmg`, `*.AppImage` 等。**强烈推荐使用此方式，因为它支持自动更新**。
-- **压缩包**: 如 `*.zip`。解压即用，但无法自动更新。
-
-**桌面应用核心优势**:
-- ✅ **无跨域限制**：作为原生桌面应用，它能彻底摆脱浏览器跨域（CORS）问题的困扰。这意味着您可以直接连接任何AI服务提供商的API，包括本地部署的Ollama或有严格安全策略的商业API，获得最完整、最稳定的功能体验。
-- ✅ **自动更新**：通过安装程序（如 `.exe`, `.dmg`）安装的版本，能够自动检查并更新到最新版。
-- ✅ **独立运行**：无需依赖浏览器，提供更快的响应和更佳的性能。
-
-### 4. 安装Chrome插件
-1. 从Chrome商店安装（由于审批较慢，可能不是最新的）：[Chrome商店地址](https://chromewebstore.google.com/detail/prompt-optimizer/cakkkhboolfnadechdlgdcnjammejlna)
-2. 点击图标即可打开提示词优化器
-
-### 5. Docker部署
 <details>
-<summary>点击查看 Docker 部署命令</summary>
+<summary>📸 View full-resolution screenshots (Optimization / Variable Templates / Arena)</summary>
+<br>
+<div align="center">
+  <p id="reviewer"><b>1. Prompt Optimization: Clearer, Better-Structured Output</b></p>
+  <p>Clarify goals, constraints, and output structure. Compare both prompt versions on the same model to see changes in organization and emphasis.</p>
+  <img src="images/product/2026-11/system-workspace-en.jpg" alt="Comparing output structure before and after prompt optimization" width="100%">
+  <br>
+  <p id="variables"><b>2. Variable Templates: Optimize Once, Reuse Across Inputs</b></p>
+  <p>Turn changing inputs into variables while reusing instructions and constraints. Compare prompt versions side by side for concise replies that follow your requirements.</p>
+  <img src="images/product/2026-11/variable-workspace-en.jpg" alt="Reusing a variable template and comparing original and optimized replies" width="100%">
+  <details>
+    <summary>See test results with different variable values</summary>
+    <img src="images/product/2026-11/variable-workspace-low-offer-en.jpg" alt="Comparing original and optimized replies with different variable values" width="100%">
+  </details>
+  <br>
+  <p id="arena"><b>3. Arena: One Task, Multiple Models</b></p>
+  <p>Give the same prompt to multiple models. Compare output quality, style, and instruction following side by side to choose a model for your task.</p>
+  <img src="images/product/2026-11/arena-comparison-en.jpg" alt="Arena comparing GPT-6.2 Astra, GPT-6.2 Sol, and DeepSeek Flash on the same task" width="100%">
+</div>
+</details>
+
+## ✨ Core Features
+
+- 🎯 **Intelligent Optimization**: One-click prompt optimization with multi-round iterative improvements to enhance AI response accuracy
+- 📝 **Multiple Optimization Modes**: System prompts, user prompts, variable templates, and multi-message context
+- ⚖️ **Arena Comparisons**: Compare models or parameter settings side by side on the same task
+- 🔄 **Analysis and Compare Evaluation**: Supports analysis, single-result evaluation, and multi-result compare evaluation to help determine whether a prompt has truly improved
+- 🤖 **Multi-model Integration**: Support for mainstream AI models including OpenAI, Gemini, DeepSeek, Grok, Zhipu AI, SiliconFlow, MiniMax, etc.
+- 🖼️ **Image Generation**: Support for Text-to-Image (T2I), Image-to-Image (I2I), and Multi-Image generation with models like Gemini, Seedream, Grok
+- 🎬 Use the **Video workspace** to write and refine video prompts. On web and desktop, generate clips with Seedance or MiniMax Hailuo and compare them side by side.
+- 🌱 **Prompt Sources**: Start from manual writing, templates, local imports, or Prompt Garden import codes
+- ⭐ **Smart Favorites**: Resource-aware prompt assets with version history, reproducible examples, media support, source binding, and workspace application
+- 📊 **Advanced Testing Mode**: Context variable management, multi-turn conversation testing, Function Calling support
+- 🔒 **Secure Architecture**: App data is stored locally by default; model requests go to your configured service
+- 📱 **Multi-platform Support**: Available as web application, desktop application, Chrome extension, and Docker deployment
+- 🔐 **Access Control**: Password protection feature for secure deployment
+- 🧩 **MCP Integration**: Connect Claude Desktop, Codex, Cursor, and other MCP clients via `@prompt-optimizer/mcp-server` (`stdio`) to reuse your desktop or web models, favorites, and history for optimization, A/B testing, and saving
+
+## 🚀 Advanced Features
+
+### Image Generation Mode
+- 🖼️ **Text-to-Image (T2I)**: Generate images from text prompts
+- 🎨 **Image-to-Image (I2I)**: Transform and optimize images based on local files
+- 🖼️ **Multi-Image Generation**: Use multiple input images to constrain subject relationships, sequential semantics, and final generation goals
+- 🔌 **Multi-model Support**: Integrated with mainstream image generation models like Gemini, Seedream, Grok
+- ⚙️ **Model Parameters**: Support model-specific parameter configuration (size, style, etc.)
+- 📥 **Preview & Download**: Real-time preview of generated results with download support
+- 🔄 **Style Transfer**: Learn style, composition, and color from reference images
+
+### Prompt Sources & Smart Favorites
+- 🌱 **Optional Prompt Sources**: Bring prompts from manual writing, templates, local files, or [Prompt Garden](https://garden.always200.com)
+- 📥 **Import & Collect**: Import prompts with metadata, media, examples, and source binding when available
+- ⭐ **Resource-aware Assets**: Save stable prompts as reusable favorites with version history
+- 🔗 **Source Binding**: Track prompt origins and maintain reproducible examples without requiring a specific source
+- 📦 **Complete Backup**: Export and import favorites with all referenced resources
+
+### Advanced Testing Mode
+- 📊 **Context Variable Management**: Custom variables, batch replacement, variable preview
+- 💬 **Multi-turn Conversation Testing**: Simulate real conversation scenarios to test prompt performance in multi-turn interactions
+- 🛠️ **Function Calling Support**: Function Calling integration with support for OpenAI and Gemini tool calling
+- 🔍 **Analysis and Evaluation Pipeline**: Supports analysis, evaluation, compare evaluation, and evaluation-driven smart rewrite in text modes
+
+Image workspace guides: [Text-to-Image](https://docs.always200.com/en/image/text2image-workspace/) · [Image-to-Image](https://docs.always200.com/en/image/image2image-workspace/) · [Multi-Image](https://docs.always200.com/en/image/multiimage-workspace/)
+
+## Quick Start
+
+### 1. Use Online Version (Recommended)
+
+Direct access: [https://prompt.always200.com](https://prompt.always200.com)
+
+The online app stores its app data in your browser. Model requests go directly to the provider you configure. For your first run, connect one working text model in **Model Manager**, then follow the [first-time tutorial](https://docs.always200.com/en/user/quick-start/) to improve and copy a prompt.
+
+### 2. Web Deployment
+
+#### Vercel Deployment
+Method 1: One-click deployment to your own Vercel:
+   [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Flinshenkx%2Fprompt-optimizer)
+
+Method 2: Fork the project and import to Vercel (Recommended):
+   - First fork the project to your GitHub account
+   - Then import the project to Vercel
+   - This allows tracking of source project updates for easy syncing of new features and fixes
+- Configure environment variables:
+  - `ACCESS_PASSWORD`: Set access password to enable access restriction
+  - `VITE_OPENAI_API_KEY` etc.: Optional private-deployment model settings. Do not preconfigure API keys on public frontend deployments because `VITE_*` values are exposed in browser assets.
+
+For more detailed deployment steps and important notes, please check:
+- [Vercel Deployment Guide](docs/user/deployment/vercel_en.md)
+- [Cloudflare Deployment Guide](docs/user/deployment/cloudflare-pages_en.md)
+
+#### Cloudflare Deployment
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/linshenkx/prompt-optimizer)
+
+Use the Deploy to Cloudflare button for the quickest public-repository setup. It creates a repository under your GitHub/GitLab account and deploys with Workers Builds. For private repositories or stricter repository-access control, import your own repository manually; keep the default deploy commands and clear the build command if Cloudflare auto-fills `pnpm run build`, because `wrangler.jsonc` builds the Web frontend and publishes `packages/web/dist` as static assets.
+
+For access control and analytics on Cloudflare, configure Cloudflare Access and Cloudflare Web Analytics in the Cloudflare dashboard. No frontend dependency or application-code change is required.
+
+### 3. Download Desktop Application
+Download the desktop build for your platform from [GitHub Releases](https://github.com/linshenkx/prompt-optimizer/releases). Use the `.exe` installer for Windows, the `.dmg` disk image for macOS, or the `.AppImage` for Linux. Where available, `.zip` archives can be extracted and run directly.
+
+The desktop app can connect to local models such as Ollama and to API providers that restrict browser requests. The Windows installer and Linux AppImage support in-app updates. On macOS, the app can check for updates. Download and install the new build from GitHub Releases.
+
+### 4. Install Chrome Extension
+1. Install from Chrome Web Store (may not be the latest version due to approval delays): [Chrome Web Store](https://chromewebstore.google.com/detail/prompt-optimizer/cakkkhboolfnadechdlgdcnjammejlna)
+2. Click the icon to open the Prompt Optimizer
+
+### 5. Docker Deployment
+<details>
+<summary>Click to view Docker deployment commands</summary>
+
+Set `ACCESS_PASSWORD` to protect the web interface. `ACCESS_USERNAME` is optional and defaults to `admin`.
 
 ```bash
-# 运行容器（默认配置）
+# Run container (default configuration)
 docker run -d -p 8081:80 --restart unless-stopped --name prompt-optimizer linshen/prompt-optimizer
 
-# 运行容器（配置API密钥和访问密码）
+# Run container (with API key configuration and password protection)
 docker run -d -p 8081:80 \
   -e VITE_OPENAI_API_KEY=your_key \
-  -e ACCESS_USERNAME=your_username \  # 可选，默认为"admin"
-  -e ACCESS_PASSWORD=your_password \  # 设置访问密码
+  -e ACCESS_USERNAME=your_username \
+  -e ACCESS_PASSWORD=your_password \
   --restart unless-stopped \
   --name prompt-optimizer \
   linshen/prompt-optimizer
 ```
 </details>
 
-> **国内镜像**: 如果Docker Hub访问较慢，可以将上述命令中的 `linshen/prompt-optimizer` 替换为 `registry.cn-guangzhou.aliyuncs.com/prompt-optimizer/prompt-optimizer`
-
-### 6. Docker Compose部署
+### 6. Docker Compose Deployment
 <details>
-<summary>点击查看 Docker Compose 部署步骤</summary>
+<summary>Click to view Docker Compose deployment steps</summary>
 
 ```bash
-# 1. 克隆仓库
+# 1. Clone the repository
 git clone https://github.com/linshenkx/prompt-optimizer.git
 cd prompt-optimizer
 
-# 2. 可选：创建.env文件配置API密钥和访问认证
+# 2. Copy the template and edit .env to set your own ACCESS_PASSWORD
+#    and any model API keys used by the Compose service.
 cp env.local.example .env
-# 编辑 .env 文件，填入实际的 API 密钥和配置
 
-# 3. 启动服务
-docker compose up -d
+# 3. Start the service
+docker compose --env-file .env -f docker/docker-compose.yml up -d
 
-# 4. 查看日志
-docker compose logs -f
-
-# 5. 访问服务
-Web 界面：http://localhost:8081
-MCP 服务器：http://localhost:8081/mcp
+# 4. View logs
+docker compose --env-file .env -f docker/docker-compose.yml logs -f
 ```
+
+The included Compose file serves the web app at `http://localhost:28081` and MCP at `http://localhost:28081/mcp`. Edit the [Compose file](docker/docker-compose.yml) to change the host port or which environment variables are passed to the container.
 </details>
 
-你还可以直接编辑docker-compose.yml文件，自定义配置：
+### 7. MCP Integration (Claude Desktop / Codex / Cursor)
 <details>
-<summary>点击查看 docker-compose.yml 示例</summary>
+<summary>Click to view MCP setup instructions</summary>
 
-```yaml
-services:
-  prompt-optimizer:
-    # 使用Docker Hub镜像
-    image: linshen/prompt-optimizer:latest
-    # 或使用阿里云镜像（国内用户推荐）
-    # image: registry.cn-guangzhou.aliyuncs.com/prompt-optimizer/prompt-optimizer:latest
-    container_name: prompt-optimizer
-    restart: unless-stopped
-    ports:
-      - "8081:80"  # Web应用端口（包含MCP服务器，通过/mcp路径访问）
-    environment:
-      # API密钥配置
-      - VITE_OPENAI_API_KEY=your_openai_key
-      - VITE_GEMINI_API_KEY=your_gemini_key
-      # 访问控制（可选）
-      - ACCESS_USERNAME=admin
-      - ACCESS_PASSWORD=your_password
-```
-</details>
+With the redesigned `@prompt-optimizer/mcp-server` (requires Node.js 24–26), AI assistants can directly reuse your existing **desktop or web** models, favorites, and history to optimize prompts, run side-by-side A/B tests, evaluate outputs, and save results—without duplicating API keys.
 
-### 7. MCP Server 使用说明
-<details>
-<summary>点击查看 MCP Server 使用说明</summary>
-
-Prompt Optimizer 现在支持 Model Context Protocol (MCP) 协议，可以与 Claude Desktop 等支持 MCP 的 AI 应用集成。
-
-当通过 Docker 运行时，MCP Server 会自动启动，并可通过 `http://ip:port/mcp` 访问。
-
-#### 环境变量配置
-
-MCP Server 需要配置 API 密钥才能正常工作。主要的 MCP 专属配置：
-
-```bash
-# MCP 服务器配置
-MCP_DEFAULT_MODEL_PROVIDER=openai  # 可选值：openai, gemini, deepseek, siliconflow, zhipu, custom
-MCP_LOG_LEVEL=info                 # 日志级别
-```
-
-#### Docker 环境下使用 MCP
-
-在 Docker 环境中，MCP Server 会与 Web 应用一起运行，您可以通过 Web 应用的相同端口访问 MCP 服务，路径为 `/mcp`。
-
-例如，如果您将容器的 80 端口映射到主机的 8081 端口：
-```bash
-docker run -d -p 8081:80 \
-  -e VITE_OPENAI_API_KEY=your-openai-key \
-  -e MCP_DEFAULT_MODEL_PROVIDER=openai \
-  --name prompt-optimizer \
-  linshen/prompt-optimizer
-```
-
-那么 MCP Server 将可以通过 `http://localhost:8081/mcp` 访问。
-
-#### Claude Desktop 集成示例
-
-要在 Claude Desktop 中使用 Prompt Optimizer，您需要在 Claude Desktop 的配置文件中添加服务配置。
-
-1. 找到 Claude Desktop 的配置目录：
-   - Windows: `%APPDATA%\Claude\services`
-   - macOS: `~/Library/Application Support/Claude/services`
-   - Linux: `~/.config/Claude/services`
-
-2. 编辑或创建 `services.json` 文件，添加以下内容：
+#### Quick Setup (`stdio`)
 
 ```json
 {
-  "services": [
-    {
-      "name": "Prompt Optimizer",
-      "url": "http://localhost:8081/mcp"
+  "mcpServers": {
+    "prompt-optimizer": {
+      "command": "npx",
+      "args": ["-y", "@prompt-optimizer/mcp-server"]
     }
-  ]
+  }
 }
 ```
 
-请确保将 `localhost:8081` 替换为您实际部署 Prompt Optimizer 的地址和端口。
+- **Desktop profile (default)**: Launch with no extra arguments to reuse your local desktop app profile (works even while the desktop app is closed), or pass `--desktop-profile=<dir>`.
+- **Web workspace**: Give your assistant the web app URL (`https://prompt.always200.com` or your self-hosted URL, or pass `--product-url=<url>`), open the one-time authorization link in the target browser profile, and click **Allow Connection**.
 
-#### 可用工具
+See the full **[MCP Integration Guide](https://docs.always200.com/en/user/mcp-server/)** for details and troubleshooting.
 
-- **optimize-user-prompt**: 优化用户提示词以提高 LLM 性能
-- **optimize-system-prompt**: 优化系统提示词以提高 LLM 性能
-- **iterate-prompt**: 对已经成熟/完善的提示词进行定向迭代优化
-
-更多详细信息，请查看 [MCP 服务器用户指南](docs/user/mcp-server.md)。
+> **Legacy note**: The Docker Streamable HTTP `/mcp` endpoint (3 static optimization tools) is kept for backwards compatibility only and receives no new features. See [Legacy Docker MCP](https://docs.always200.com/en/user/mcp-server/#legacy-docker-mcp).
 </details>
 
-## ⚙️ API密钥配置
+## ⚙️ API Key Configuration
 
 <details>
-<summary>点击查看API密钥配置方法</summary>
+<summary>Click to view API key configuration methods</summary>
 
-### 方式一：通过界面配置（推荐）
-1. 点击界面右上角的"⚙️设置"按钮
-2. 选择"模型管理"选项卡
-3. 点击需要配置的模型（如OpenAI、Gemini、DeepSeek等）
-4. 在弹出的配置框中输入对应的API密钥
-5. 点击"保存"即可
+### Method 1: Via Interface (Recommended)
 
-支持的模型：OpenAI、Gemini、DeepSeek、Zhipu智谱、SiliconFlow、自定义API（OpenAI兼容接口）
+1. Open **Model Manager** from the top bar.
+2. In **Text Models**, click **Add**. Select a provider, enter its API key, and select a model your account can use.
+3. Click **Test Connection**, then **Create**.
 
-除了API密钥，您还可以在模型配置界面为每个模型单独设置高级LLM参数。这些参数通过一个名为 `llmParams` 的字段进行配置，它允许您以键值对的形式指定LLM SDK支持的任何参数，从而更精细地控制模型行为。
+Set connection defaults under **Advanced Parameters** in Model Manager. To try a different setting for one test, open that test's model dropdown and adjust the parameters it exposes. See [Model Selection and Parameters](https://docs.always200.com/en/basic/model-parameters/).
 
-**高级LLM参数配置示例：**
-- **OpenAI/兼容API**: `{"temperature": 0.7, "max_tokens": 4096, "timeout": 60000}`
-- **Gemini**: `{"temperature": 0.8, "maxOutputTokens": 2048, "topP": 0.95}`
-- **DeepSeek**: `{"temperature": 0.5, "top_p": 0.9, "frequency_penalty": 0.1}`
-
-有关 `llmParams` 的更详细说明和配置指南，请参阅 [LLM参数配置指南](docs/developer/llm-params-guide.md)。
-
-### 方式二：通过环境变量配置
-Docker部署时通过 `-e` 参数配置环境变量：
+### Method 2: Via Environment Variables
+Configure environment variables through the `-e` parameter when deploying with Docker:
 
 ```bash
 -e VITE_OPENAI_API_KEY=your_key
 -e VITE_GEMINI_API_KEY=your_key
 -e VITE_DEEPSEEK_API_KEY=your_key
+-e VITE_GROK_API_KEY=your_key
 -e VITE_ZHIPU_API_KEY=your_key
 -e VITE_SILICONFLOW_API_KEY=your_key
--e VITE_CUSTOM_API_KEY=your_custom_api_key
--e VITE_CUSTOM_API_BASE_URL=your_custom_api_base_url
--e VITE_CUSTOM_API_MODEL=your_custom_model_name
+
+# Multiple Custom Models Configuration (Unlimited Quantity)
+-e VITE_CUSTOM_API_KEY_ollama=dummy_key
+-e VITE_CUSTOM_API_BASE_URL_ollama=http://localhost:11434/v1
+-e VITE_CUSTOM_API_MODEL_ollama=qwen2.5:7b
 ```
+
+> 📖 **Detailed Configuration Guide**: See [Multiple Custom Models Documentation](./docs/user/multi-custom-models_en.md) for complete configuration methods and advanced usage
 
 </details>
 
-## 本地开发
-详细文档可查看 [开发文档](dev.md)
+## Local Development
+Use Node.js 24 (24.22.1 or later in the 24.x series) and pnpm 10.6.1. See the [development guide](docs/developer/development.md) for details.
 
 <details>
-<summary>点击查看本地开发命令</summary>
+<summary>Click to view local development commands</summary>
 
 ```bash
-# 1. 克隆项目
+# 1. Clone the project
 git clone https://github.com/linshenkx/prompt-optimizer.git
 cd prompt-optimizer
 
-# 2. 安装依赖
+# 2. Install dependencies
 pnpm install
 
-# 3. 启动开发服务
-pnpm dev               # 主开发命令：构建core/ui并运行web应用
-pnpm dev:web          # 仅运行web应用
-pnpm dev:fresh        # 完整重置并重新启动开发环境
+# 3. Start development server
+pnpm dev               # Main development command: build core/ui and run web app
+pnpm dev:fresh        # Complete reset and restart development environment
 ```
 </details>
 
-## 🗺️ 开发路线
+## 🗺️ Roadmap
 
-- [x] 基础功能开发
-- [x] Web应用发布
-- [x] Chrome插件发布
-- [x] 国际化支持
-- [x] 支持系统提示词优化和用户提示词优化
-- [x] 桌面应用发布
-- [x] mcp服务发布
+- [x] Basic feature development
+- [x] Web application release
+- [x] Chrome extension release
+- [x] Internationalization support
+- [x] Support for system prompt optimization and user prompt optimization
+- [x] Desktop application release
+- [x] MCP service release
+- [x] Advanced mode: Variable management, context testing, function calling
+- [x] Image generation: Text-to-Image (T2I) and Image-to-Image (I2I) support
+- [x] Prompt favorites and template management
+- [ ] Support for workspace/project management
 
-详细的项目状态可查看 [项目状态文档](docs/project-status.md)
+For detailed project status, see [Project Status Document](docs/project/project-status.md)
 
-## 📖 相关文档
+## 📖 Related Documentation
 
-- [文档索引](docs/README.md) - 所有文档的索引
-- [技术开发指南](docs/developer/technical-development-guide.md) - 技术栈和开发规范
-- [LLM参数配置指南](docs/developer/llm-params-guide.md) - 高级LLM参数配置详细说明
-- [项目结构](docs/developer/project-structure.md) - 详细的项目结构说明
-- [项目状态](docs/project/project-status.md) - 当前进度和计划
-- [产品需求](docs/project/prd.md) - 产品需求文档
-- [Vercel部署指南](docs/user/deployment/vercel.md) - Vercel部署详细说明
-
+- [Documentation Index](docs/README.md) - Index of all documentation
+- [Technical Development Guide](docs/developer/technical-development-guide.md) - Technology stack and development specifications
+- [LLM Parameters Configuration Guide](docs/developer/llm-params-guide.md) - Detailed guide for advanced LLM parameter configuration
+- [Project Structure](docs/developer/project-structure.md) - Detailed project structure description
+- [Project Status](docs/project/project-status.md) - Current progress and plans
+- [Product Requirements](docs/project/prd.md) - Product requirements document
+- [Vercel Deployment Guide](docs/user/deployment/vercel_en.md) - Detailed instructions for Vercel deployment
+- [Cloudflare Deployment Guide](docs/user/deployment/cloudflare-pages_en.md) - Web frontend deployment on Cloudflare Workers / Pages
 
 ## Star History
 
@@ -319,91 +319,131 @@ pnpm dev:fresh        # 完整重置并重新启动开发环境
  </picture>
 </a>
 
-## 常见问题
+## FAQ
 
 <details>
-<summary>点击查看常见问题解答</summary>
+<summary>Click to view frequently asked questions</summary>
 
-### API连接问题
+### API Connection Issues
 
-#### Q1: 为什么配置好API密钥后仍然无法连接到模型服务？
-**A**: 大多数连接失败是由**跨域问题**（CORS）导致的。由于本项目是纯前端应用，浏览器出于安全考虑会阻止直接访问不同源的API服务。模型服务如未正确配置CORS策略，会拒绝来自浏览器的直接请求。
+#### Q1: Why can't I connect to the model service after configuring the API key?
+**A**: Most connection failures are caused by **Cross-Origin Resource Sharing (CORS)** issues. As this project is a pure frontend application, browsers block direct access to API services from different origins for security reasons. Model services will reject direct requests from browsers if CORS policies are not correctly configured.
 
-#### Q2: 如何解决本地Ollama的连接问题？
-**A**: Ollama完全支持OpenAI标准接口，只需配置正确的跨域策略：
-1. 设置环境变量 `OLLAMA_ORIGINS=*` 允许任意来源的请求
-2. 如仍有问题，设置 `OLLAMA_HOST=0.0.0.0:11434` 监听任意IP地址
+#### Q2: How to solve Ollama connection issues?
+**A**: Ollama fully supports the OpenAI standard interface, just configure the correct CORS policy:
+1. Set environment variable `OLLAMA_ORIGINS=*` to allow requests from any origin
+2. If issues persist, set `OLLAMA_HOST=0.0.0.0:11434` to listen on any IP address
 
-#### Q3: 如何解决商业API（如Nvidia的DS API、字节跳动的火山API）的跨域问题？
-**A**: 这些平台通常有严格的跨域限制，推荐以下解决方案：
+#### Q3: How to solve CORS issues with commercial APIs (such as Nvidia's DS API, ByteDance's Volcano API)?
+**A**: These platforms typically have strict CORS restrictions. Recommended solutions:
 
-1. **使用Vercel代理**（便捷方案）
-   - 使用在线版本：[prompt.always200.com](https://prompt.always200.com)
-   - 或自行部署到Vercel平台
-   - 在模型设置中勾选"使用Vercel代理"选项
-   - 请求流向：浏览器→Vercel→模型服务提供商
-   - 详细步骤请参考 [Vercel部署指南](docs/user/deployment/vercel.md)
+1. **Use Desktop Application** (Most Recommended)
+   - Desktop app has no CORS restrictions as a native application
+   - Can directly connect to any API service, including locally deployed models
+   - Provides the most complete and stable feature experience
+   - Download from [GitHub Releases](https://github.com/linshenkx/prompt-optimizer/releases)
 
-2. **使用自部署的API中转服务**（可靠方案）
-   - 部署如OneAPI等开源API聚合/代理工具
-   - 在设置中配置为自定义API端点
-   - 请求流向：浏览器→中转服务→模型服务提供商
+2. **Use Self-deployed API Proxy Service** (Professional solution)
+   - Deploy open-source API aggregation/proxy tools like OneAPI, NewAPI
+   - Configure as custom API endpoint in settings
+   - Request flow: Browser → Proxy service → Model service provider
+   - Full control over security policies and access permissions
 
-#### Q4: Vercel代理有什么缺点或风险？
-**A**: 使用Vercel代理可能会触发某些模型服务提供商的风控机制。部分厂商可能会将来自Vercel的请求判定为代理行为，从而限制或拒绝服务。如遇此问题，建议使用自部署的中转服务。
+**Note**: All web versions (including online version, Vercel deployment, Docker deployment) are pure frontend applications and subject to browser CORS restrictions. Only the desktop version or using an API proxy service can solve CORS issues.
 
-#### Q5: 我已正确配置本地模型（如Ollama）的跨域策略，为什么使用在线版依然无法连接？
-**A**: 这是由浏览器的**混合内容（Mixed Content）安全策略**导致的。出于安全考虑，浏览器会阻止安全的HTTPS页面（如在线版）向不安全的HTTP地址（如您的本地Ollama服务）发送请求。
+#### Q4: I have correctly configured CORS policies for my local model (like Ollama), why can't I still connect using the online version?
+**A**: This is caused by the browser's **Mixed Content security policy**. For security reasons, browsers block secure HTTPS pages (like the online version) from sending requests to insecure HTTP addresses (like your local Ollama service).
 
-**解决方案**：
-为了绕过此限制，您需要让应用和API处于同一种协议下（例如，都是HTTP）。推荐以下几种方式：
-1. **使用桌面版**：桌面应用没有浏览器限制，是连接本地模型最稳定可靠的方式。
-2. **docker部署**：docker部署也是http
-3. **使用Chrome插件**：插件在某些情况下也可以绕过部分安全限制。
+**Solutions**:
+To bypass this limitation, you need to have the application and API under the same protocol (e.g., both HTTP). We recommend the following approaches:
+1. **Use the desktop version**: Desktop applications have no browser restrictions and are the most stable and reliable way to connect to local models
+2. **Use Docker deployment (HTTP)**: Access via `http://localhost:8081`, both the app and local Ollama use HTTP
+3. **Use Chrome extension**: Extensions can bypass some security restrictions in certain situations
+
+### macOS Desktop Application Issues
+
+#### Q5: macOS shows "damaged" or "unverified developer" when opening the app?
+**A**: This is because the application has not been signed with an Apple Developer certificate. Due to the high cost of Apple Developer accounts, the desktop application is currently unsigned.
+
+**Solution**:
+Run the following command in Terminal to remove the quarantine attribute:
+
+```bash
+# For installed applications
+xattr -rd com.apple.quarantine /Applications/PromptOptimizer.app
+
+# For downloaded .dmg files (run before installation)
+xattr -rd com.apple.quarantine ~/Downloads/PromptOptimizer-*.dmg
+```
+
+After running the command, you can open the application normally.
 
 </details>
 
 
-## 🤝 参与贡献
+## 🤝 Contributing
 
 <details>
-<summary>点击查看贡献指南</summary>
+<summary>Click to view contribution guidelines</summary>
 
-1. Fork 本仓库
-2. 创建特性分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m '添加某个特性'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 提交 Pull Request
+1. Fork the repository
+2. Create a feature branch (`git checkout -b feature/AmazingFeature`)
+3. Commit your changes (`git commit -m 'Add some feature'`)
+4. Push to the branch (`git push origin feature/AmazingFeature`)
+5. Open a Pull Request
 
-提示：使用cursor工具开发时，建议在提交前:
-1. 使用"code_review"规则进行代码审查
-2. 按照审查报告格式检查:
-   - 变更的整体一致性
-   - 代码质量和实现方式
-   - 测试覆盖情况
-   - 文档完善程度
-3. 根据审查结果进行优化后再提交
+Tip: When developing with Cursor tool, it is recommended to do the following before committing:
+1. Use the "CodeReview" rule for review
+2. Check according to the review report format:
+   - Overall consistency of changes
+   - Code quality and implementation method
+   - Test coverage
+   - Documentation completeness
+3. Optimize based on review results before submitting
 
 </details>
 
-## 👏 贡献者名单
+## 👏 Contributors
 
-感谢所有为项目做出贡献的开发者！
+Thanks to all the developers who have contributed to this project!
 
 <a href="https://github.com/linshenkx/prompt-optimizer/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=linshenkx/prompt-optimizer" alt="贡献者" />
+  <img src="https://contrib.rocks/image?repo=linshenkx/prompt-optimizer" alt="Contributors" />
 </a>
 
-## 📄 开源协议
+## 🙏 Acknowledgements
 
-本项目采用 [MIT](LICENSE) 协议开源。
+This project was partly inspired by [LangGPT](https://github.com/langgptai/LangGPT) in prompt engineering and structured prompt design. Thanks to the LangGPT project and community for their open-source sharing and continued exploration.
+
+## 📄 License
+
+This project is licensed under [AGPL-3.0](LICENSE).
+
+**In simple terms**: You can freely use, modify, and commercialize this project, but if you turn it into a website or service for others, you must share your source code.
+
+<details>
+<summary>👉 Click for detailed explanation</summary>
+
+**What you can do:**
+- ✅ Personal use, learning, and research
+- ✅ Internal company use (not offering public services)
+- ✅ Modify code for commercial projects
+- ✅ Charge for products or services
+
+**What you must do:**
+- 📖 If distributing software or offering network services, disclose source code
+- 📝 Preserve original author's copyright notices
+
+**Core principle**: Commercial use is allowed, but not closed-source.
+
+</details>
 
 ---
 
-如果这个项目对你有帮助，请考虑给它一个 Star ⭐️
+If this project is helpful to you, please consider giving it a Star ⭐️
 
-## 👥 联系我们
+## 👥 Contact Us
 
-- 提交 Issue
-- 发起 Pull Request
-- 加入讨论组
+- Submit an Issue
+- Create a Pull Request
+- Join the discussion group 

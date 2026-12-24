@@ -5,30 +5,152 @@ on:
     tags:
       - 'v*.*.*'        # 正式版本: v1.0.0, v2.1.3
       - 'v*.*.*-*'      # 预览版本: v1.0.0-beta.1, v1.0.0-rc.1
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '当前所选 ref 上待发布的版本号（支持 v2.8.0 或 2.8.0）'
+        required: true
+        type: string
+
+# Serialize release side effects, including stable image aliases.
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
 
 env:
-  NODE_VERSION: '22'
-  PNPM_VERSION: '10.6.1'
+  NODE_VERSION: '24.22.1'
 
 jobs:
-  # 构建 Windows 版本
-  build-windows:
-    runs-on: windows-latest
+  test:
+    needs: [validate-release-notes]
+    uses: ./.github/workflows/test.yml
+
+  validate-release-notes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0  # 获取完整的git历史
-          fetch-tags: true  # 确保获取所有tags
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 设置 Node.js 环境
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 校验版本与源码身份
+        id: version
+        env:
+          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/release-channel.js
+
+      - name: 校验版本说明文件
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/release-notes.js check "$RELEASE_VERSION"
+
+  prepare-release:
+    needs: [test, validate-release-notes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_no_prefix: ${{ steps.version.outputs.version_no_prefix }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      version_type: ${{ steps.version.outputs.version_type }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
+      extension_version: ${{ steps.version.outputs.extension_version }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 设置 Node.js 环境
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 获取已验证的版本身份
+        id: version
+        env:
+          RELEASE_VERSION: ${{ needs.validate-release-notes.outputs.version }}
+          RELEASE_SHA: ${{ needs.validate-release-notes.outputs.source_sha }}
+        run: node scripts/release-channel.js
+
+      - name: Check published versions before preparing a draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_SHA: ${{ steps.version.outputs.source_sha }}
+        run: node scripts/release-channel.js --check-state
+
+      - name: 生成 Release 正文
+        run: |
+          CURRENT_TAG="${{ steps.version.outputs.version }}"
+          node scripts/release-notes.js render-body "$CURRENT_TAG" "${{ github.repository }}" > release_body.md
+          echo "Generated release body:"
+          cat release_body.md
+
+      - name: 创建或更新 Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+        run: |
+          if gh release view "$VERSION" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$VERSION" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "Refusing to overwrite an already published release; use a new version"
+              exit 1
+            fi
+            echo "Resuming the existing draft release"
+            gh release edit "$VERSION" \
+              --repo "${{ github.repository }}" \
+              --title "$VERSION" \
+              --notes-file release_body.md \
+              --prerelease="$IS_PRERELEASE"
+          else
+            echo "Creating draft release shell"
+            gh release create "$VERSION" \
+              --repo "${{ github.repository }}" \
+              --title "$VERSION" \
+              --notes-file release_body.md \
+              --verify-tag \
+              --draft \
+              --prerelease="$IS_PRERELEASE"
+          fi
+
+  # 构建 Windows 版本
+  build-windows:
+    needs: [prepare-release]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 安装 pnpm
-        uses: pnpm/action-setup@v2
+        uses: pnpm/action-setup@v6
         with:
-          version: ${{ env.PNPM_VERSION }}
           run_install: false
 
       - name: 设置 Node.js 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
@@ -38,124 +160,157 @@ jobs:
         run: |
           $pkgPath = "packages/desktop/package.json"
           $pkgJson = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $tagVersion = "${{ needs.prepare-release.outputs.version_no_prefix }}"
 
-          # 1. 从 Git 标签提取版本号 (移除 'v' 前缀)
-          $tagVersion = "${{ github.ref }}".replace("refs/tags/v", "")
-          $pkgJson.version = $tagVersion
           Write-Host "✅ Set version to: $tagVersion"
 
-          # 2. 设置仓库地址 (自动感知当前仓库)
           $repoUrl = "https://github.com/${{ github.repository }}.git"
+          $pkgJson.version = $tagVersion
           $pkgJson.repository.url = $repoUrl
-          Write-Host "✅ Set repository URL to: $repoUrl"
 
-          # 3. 从当前仓库信息提取 owner 和 repo
           $repoInfo = "${{ github.repository }}".split("/")
           $repoOwner = $repoInfo[0]
           $repoName = $repoInfo[1]
-          Write-Host "✅ Set repository owner to: $repoOwner"
-          Write-Host "✅ Set repository name to: $repoName"
+          $pkgJson.build.publish.owner = $repoOwner
+          $pkgJson.build.publish.repo = $repoName
 
-          # 4. 判断版本类型
-          $isPrerelease = $False
-          $versionType = "release"
-
-          if ($tagVersion -match "-(alpha|beta|rc)") {
-            $isPrerelease = $True
-            $versionType = "prerelease"
-            Write-Host "🧪 Detected prerelease version"
-          } elseif ($tagVersion -match "-(hotfix|patch)") {
-            $isPrerelease = $False
-            $versionType = "hotfix"
-            Write-Host "🔧 Detected hotfix version"
-          } else {
-            $isPrerelease = $False
-            $versionType = "release"
-            Write-Host "🚀 Detected stable release version"
-          }
-
-          # 5. 设置 publish 配置 (固定为公开仓库)
-          $publishConfig = @{ 
-            provider = "github"
-            owner = $repoOwner
-            repo = $repoName
-            private = $False
-          }
-          $pkgJson.build.publish = $publishConfig
-          Write-Host "✅ Set publish config (owner: $repoOwner, repo: $repoName, private: false)"
-
-          # 6. 将修改写回文件
           $pkgJson | ConvertTo-Json -Depth 10 | Set-Content $pkgPath -Encoding UTF8
-          Write-Host "✅ package.json updated successfully"
 
-          # 7. 输出配置摘要
           Write-Host ""
           Write-Host "📋 Configuration Summary:"
           Write-Host "   Version: $tagVersion"
-          Write-Host "   Type: $versionType"
+          Write-Host "   Type: ${{ needs.prepare-release.outputs.version_type }}"
           Write-Host "   Repository: $repoUrl"
           Write-Host "   Owner: $repoOwner"
           Write-Host "   Repo: $repoName"
           Write-Host "   Private: false (fixed)"
-          Write-Host "   Prerelease: $isPrerelease"
+          Write-Host "   Prerelease: ${{ needs.prepare-release.outputs.is_prerelease }}"
 
       - name: 安装依赖
         run: pnpm install
 
       - name: 构建 Desktop 应用
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_FOR_UPDATER }}
-        run: pnpm build:desktop
+        run: pnpm build:desktop:ci
 
       - name: 验证构建产物
         shell: bash
         run: |
           echo "Checking build artifacts..."
           ls -la packages/desktop/dist/ || echo "No dist directory found"
-          
-          # 检查是否有构建产物
-          exe_files=$(find packages/desktop/dist -name "*.exe" 2>/dev/null | wc -l)
-          zip_files=$(find packages/desktop/dist -name "*.zip" 2>/dev/null | wc -l)
-          
-          echo "Found $exe_files .exe files and $zip_files .zip files"
-          
-          if [ "$exe_files" -eq 0 ] && [ "$zip_files" -eq 0 ]; then
-            echo "Error: No build artifacts (.exe or .zip) found in packages/desktop/dist/"
-            echo "Directory contents:"
-            find packages/desktop/dist -type f 2>/dev/null || echo "Directory not found or empty"
+
+          for arch in x64 arm64; do
+            exe_count=$(find packages/desktop/dist -maxdepth 1 -name "PromptOptimizer-*-win-${arch}.exe" 2>/dev/null | wc -l)
+            zip_count=$(find packages/desktop/dist -maxdepth 1 -name "PromptOptimizer-*-win-${arch}.zip" 2>/dev/null | wc -l)
+            blockmap_count=$(find packages/desktop/dist -maxdepth 1 -name "PromptOptimizer-*-win-${arch}.exe.blockmap" 2>/dev/null | wc -l)
+            echo "Arch ${arch}: exe=${exe_count}, zip=${zip_count}, blockmap=${blockmap_count}"
+
+            if [ "$exe_count" -eq 0 ] || [ "$zip_count" -eq 0 ] || [ "$blockmap_count" -eq 0 ]; then
+              echo "Error: Windows ${arch} build is missing required release artifacts (.exe, .zip, or .exe.blockmap)"
+              find packages/desktop/dist -maxdepth 1 -type f 2>/dev/null || true
+              exit 1
+            fi
+          done
+
+          if [ ! -f packages/desktop/dist/latest.yml ] || \
+             ! grep -q -- "-win-x64.exe" packages/desktop/dist/latest.yml || \
+             ! grep -q -- "-win-arm64.exe" packages/desktop/dist/latest.yml; then
+            echo "Error: latest.yml is missing or does not contain both win-x64 and win-arm64 installer entries"
+            cat packages/desktop/dist/latest.yml 2>/dev/null || true
             exit 1
           fi
-          
+
           echo "Build artifacts verification passed"
 
-      - name: 上传 Windows 构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-build
-          path: |
-            packages/desktop/dist/PromptOptimizer-*.exe
-            packages/desktop/dist/PromptOptimizer-*.zip
-            packages/desktop/dist/latest*.yml
-          retention-days: 30
+      - name: 验证 Windows x64 从官方 v2.16.2 静默升级、重装及卸载
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.version_no_prefix }}
+        run: |
+          $baselineAsset = 'PromptOptimizer-2.16.2-win-x64.exe'
+          gh release download v2.16.2 --repo linshenkx/prompt-optimizer --pattern $baselineAsset --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Could not download official $baselineAsset" }
+          $baseline = Join-Path $env:RUNNER_TEMP $baselineAsset
+          if ((Get-FileHash -LiteralPath $baseline).Hash -ne '8d5d79ec5be35fffcbac9a3090bbd8cd5af0f4484fc21586397135bb6a8f4f13') {
+            throw "SHA256 mismatch for $baselineAsset"
+          }
+
+          $candidate = (Get-Item -LiteralPath "packages/desktop/dist/PromptOptimizer-$env:TARGET_VERSION-win-x64.exe").FullName
+          $candidatePE = (Get-Item -LiteralPath 'packages/desktop/dist/win-unpacked/PromptOptimizer.exe').VersionInfo.ProductVersion
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\PromptOptimizer'
+          $app = Join-Path $installDir 'PromptOptimizer.exe'
+          $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\6b66757e-9dfb-5648-8654-e4b7d1a508e9'
+          $installArgs = '/S /currentuser --no-desktop-shortcut'
+
+          function Invoke-Setup($file, $arguments) {
+            Write-Host "Running $file $arguments"
+            $process = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+            if ($process.ExitCode -ne 0) { throw "$file exited with $($process.ExitCode)" }
+          }
+
+          function Assert-InstalledVersion($version, $expectedPE) {
+            $display = Get-ItemPropertyValue -LiteralPath $registration -Name DisplayVersion -ErrorAction Stop
+            $product = (Get-Item -LiteralPath $app -ErrorAction Stop).VersionInfo.ProductVersion
+            Write-Host "Installed DisplayVersion=$display ProductVersion=$product"
+            if ($display -ne $version -or !$expectedPE -or $product -ne $expectedPE) {
+              throw "Expected DisplayVersion=$version and ProductVersion=$expectedPE"
+            }
+          }
+
+          Invoke-Setup $baseline $installArgs
+          Assert-InstalledVersion '2.16.2' '2.16.2.0'
+          Invoke-Setup $candidate $installArgs
+          Assert-InstalledVersion $env:TARGET_VERSION $candidatePE
+          Invoke-Setup $candidate $installArgs
+          Assert-InstalledVersion $env:TARGET_VERSION $candidatePE
+
+          $uninstaller = Join-Path $env:RUNNER_TEMP 'po-smoke-uninstaller.exe'
+          Copy-Item -LiteralPath (Join-Path $installDir 'Uninstall PromptOptimizer.exe') -Destination $uninstaller
+          Invoke-Setup $uninstaller "/S /currentuser _?=$installDir"
+          if ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $registration)) {
+            throw 'Silent uninstall left the application executable or uninstall registration behind'
+          }
+
+      - name: 清理调试文件
+        shell: bash
+        run: find packages/desktop/dist -type f -name "builder-debug.yml" -delete
+
+      - name: 直接上传 Windows Release Assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          gh release upload "$VERSION" \
+            packages/desktop/dist/PromptOptimizer-*.exe \
+            packages/desktop/dist/PromptOptimizer-*.zip \
+            packages/desktop/dist/*.blockmap \
+            packages/desktop/dist/latest*.yml \
+            --repo "${{ github.repository }}" \
+            --clobber
 
   # 构建 macOS 版本
   build-macos:
+    needs: [prepare-release]
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0  # 获取完整的git历史
-          fetch-tags: true  # 确保获取所有tags
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 安装 pnpm
-        uses: pnpm/action-setup@v2
+        uses: pnpm/action-setup@v6
         with:
-          version: ${{ env.PNPM_VERSION }}
           run_install: false
 
       - name: 设置 Node.js 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
@@ -163,118 +318,94 @@ jobs:
       - name: 动态配置 package.json
         run: |
           PKG_PATH="packages/desktop/package.json"
-          
-          # 1. 从 Git 标签提取版本号 (移除 'v' 前缀)
-          TAG_VERSION="${{ github.ref }}"
-          TAG_VERSION="${TAG_VERSION#refs/tags/v}"
-          echo "✅ Set version to: $TAG_VERSION"
-          
-          # 2. 设置仓库地址 (自动感知当前仓库)
+          TAG_VERSION="${{ needs.prepare-release.outputs.version_no_prefix }}"
           REPO_URL="https://github.com/${{ github.repository }}.git"
-          echo "✅ Set repository URL to: $REPO_URL"
-          
-          # 3. 从当前仓库信息提取 owner 和 repo
           IFS='/' read -r REPO_OWNER REPO_NAME <<< "${{ github.repository }}"
-          echo "✅ Set repository owner to: $REPO_OWNER"
-          echo "✅ Set repository name to: $REPO_NAME"
-          
-          # 4. 判断版本类型
-          IS_PRERELEASE=false
-          VERSION_TYPE="release"
-          
-          if [[ $TAG_VERSION =~ -(alpha|beta|rc) ]]; then
-            IS_PRERELEASE=true
-            VERSION_TYPE="prerelease"
-            echo "🧪 Detected prerelease version"
-          elif [[ $TAG_VERSION =~ -(hotfix|patch) ]]; then
-            IS_PRERELEASE=false
-            VERSION_TYPE="hotfix"
-            echo "🔧 Detected hotfix version"
-          else
-            IS_PRERELEASE=false
-            VERSION_TYPE="release"
-            echo "🚀 Detected stable release version"
-          fi
-          
-          # 5. 使用 jq 更新 package.json
+
           jq --arg version "$TAG_VERSION" \
              --arg repo_url "$REPO_URL" \
              --arg repo_owner "$REPO_OWNER" \
              --arg repo_name "$REPO_NAME" \
-             '.version = $version | 
-              .repository.url = $repo_url | 
-              .build.publish = {provider: "github", owner: $repo_owner, repo: $repo_name, private: false}' \
+             '.version = $version |
+              .repository.url = $repo_url |
+              .build.publish.owner = $repo_owner |
+              .build.publish.repo = $repo_name' \
              "$PKG_PATH" > "${PKG_PATH}.tmp" && mv "${PKG_PATH}.tmp" "$PKG_PATH"
-          
+
           echo "✅ package.json updated successfully"
-          
-          # 6. 输出配置摘要
           echo ""
           echo "📋 Configuration Summary:"
           echo "   Version: $TAG_VERSION"
-          echo "   Type: $VERSION_TYPE"
+          echo "   Type: ${{ needs.prepare-release.outputs.version_type }}"
           echo "   Repository: $REPO_URL"
           echo "   Owner: $REPO_OWNER"
           echo "   Repo: $REPO_NAME"
           echo "   Private: false (fixed)"
-          echo "   Prerelease: $IS_PRERELEASE"
+          echo "   Prerelease: ${{ needs.prepare-release.outputs.is_prerelease }}"
 
       - name: 安装依赖
         run: pnpm install
 
       - name: 构建 Desktop 应用
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_FOR_UPDATER }}
-        run: pnpm build:desktop
+        run: pnpm build:desktop:ci
 
       - name: 验证构建产物
         run: |
           echo "Checking build artifacts..."
           ls -la packages/desktop/dist/ || echo "No dist directory found"
-          
-          # 检查是否有构建产物
+
           dmg_files=$(find packages/desktop/dist -name "*.dmg" 2>/dev/null | wc -l)
           zip_files=$(find packages/desktop/dist -name "*.zip" 2>/dev/null | wc -l)
-          
-          echo "Found $dmg_files .dmg files and $zip_files .zip files"
-          
-          if [ "$dmg_files" -eq 0 ] && [ "$zip_files" -eq 0 ]; then
-            echo "Error: No build artifacts (.dmg or .zip) found in packages/desktop/dist/"
+          blockmap_files=$(find packages/desktop/dist -name "*.blockmap" 2>/dev/null | wc -l)
+
+          echo "Found $dmg_files .dmg files, $zip_files .zip files, and $blockmap_files .blockmap files"
+
+          if [ "$dmg_files" -eq 0 ] || [ "$zip_files" -eq 0 ] || [ "$blockmap_files" -eq 0 ]; then
+            echo "Error: macOS build is missing required release artifacts (.dmg, .zip, or .blockmap)"
             echo "Directory contents:"
             find packages/desktop/dist -type f 2>/dev/null || echo "Directory not found or empty"
             exit 1
           fi
-          
+
           echo "Build artifacts verification passed"
 
-      - name: 上传 macOS 构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-build
-          path: |
-            packages/desktop/dist/*.dmg
-            packages/desktop/dist/*.zip
-            packages/desktop/dist/*.yml
-          retention-days: 30
+      - name: 清理调试文件
+        run: find packages/desktop/dist -type f -name "builder-debug.yml" -delete
+
+      - name: 直接上传 macOS Release Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          gh release upload "$VERSION" \
+            packages/desktop/dist/*.dmg \
+            packages/desktop/dist/*.zip \
+            packages/desktop/dist/*.blockmap \
+            packages/desktop/dist/*.yml \
+            --repo "${{ github.repository }}" \
+            --clobber
 
   # 构建 Linux 版本
   build-linux:
+    needs: [prepare-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0  # 获取完整的git历史
-          fetch-tags: true  # 确保获取所有tags
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: 安装 pnpm
-        uses: pnpm/action-setup@v2
+        uses: pnpm/action-setup@v6
         with:
-          version: ${{ env.PNPM_VERSION }}
           run_install: false
 
       - name: 设置 Node.js 环境
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'pnpm'
@@ -282,302 +413,288 @@ jobs:
       - name: 动态配置 package.json
         run: |
           PKG_PATH="packages/desktop/package.json"
-          
-          # 1. 从 Git 标签提取版本号 (移除 'v' 前缀)
-          TAG_VERSION="${{ github.ref }}"
-          TAG_VERSION="${TAG_VERSION#refs/tags/v}"
-          echo "✅ Set version to: $TAG_VERSION"
-          
-          # 2. 设置仓库地址 (自动感知当前仓库)
+          TAG_VERSION="${{ needs.prepare-release.outputs.version_no_prefix }}"
           REPO_URL="https://github.com/${{ github.repository }}.git"
-          echo "✅ Set repository URL to: $REPO_URL"
-          
-          # 3. 从当前仓库信息提取 owner 和 repo
           IFS='/' read -r REPO_OWNER REPO_NAME <<< "${{ github.repository }}"
-          echo "✅ Set repository owner to: $REPO_OWNER"
-          echo "✅ Set repository name to: $REPO_NAME"
-          
-          # 4. 判断版本类型
-          IS_PRERELEASE=false
-          VERSION_TYPE="release"
-          
-          if [[ $TAG_VERSION =~ -(alpha|beta|rc) ]]; then
-            IS_PRERELEASE=true
-            VERSION_TYPE="prerelease"
-            echo "🧪 Detected prerelease version"
-          elif [[ $TAG_VERSION =~ -(hotfix|patch) ]]; then
-            IS_PRERELEASE=false
-            VERSION_TYPE="hotfix"
-            echo "🔧 Detected hotfix version"
-          else
-            IS_PRERELEASE=false
-            VERSION_TYPE="release"
-            echo "🚀 Detected stable release version"
-          fi
-          
-          # 5. 使用 jq 更新 package.json
+
           jq --arg version "$TAG_VERSION" \
              --arg repo_url "$REPO_URL" \
              --arg repo_owner "$REPO_OWNER" \
              --arg repo_name "$REPO_NAME" \
-             '.version = $version | 
-              .repository.url = $repo_url | 
-              .build.publish = {provider: "github", owner: $repo_owner, repo: $repo_name, private: false}' \
+             '.version = $version |
+              .repository.url = $repo_url |
+              .build.publish.owner = $repo_owner |
+              .build.publish.repo = $repo_name' \
              "$PKG_PATH" > "${PKG_PATH}.tmp" && mv "${PKG_PATH}.tmp" "$PKG_PATH"
-          
+
           echo "✅ package.json updated successfully"
-          
-          # 6. 输出配置摘要
           echo ""
           echo "📋 Configuration Summary:"
           echo "   Version: $TAG_VERSION"
-          echo "   Type: $VERSION_TYPE"
+          echo "   Type: ${{ needs.prepare-release.outputs.version_type }}"
           echo "   Repository: $REPO_URL"
           echo "   Owner: $REPO_OWNER"
           echo "   Repo: $REPO_NAME"
           echo "   Private: false (fixed)"
-          echo "   Prerelease: $IS_PRERELEASE"
+          echo "   Prerelease: ${{ needs.prepare-release.outputs.is_prerelease }}"
 
       - name: 安装依赖
         run: pnpm install
 
       - name: 构建 Desktop 应用
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN_FOR_UPDATER }}
-        run: pnpm build:desktop
+        run: pnpm build:desktop:ci
 
       - name: 验证构建产物
         run: |
           echo "Checking build artifacts..."
           ls -la packages/desktop/dist/ || echo "No dist directory found"
-          
-          # 检查是否有构建产物
+
           appimage_files=$(find packages/desktop/dist -name "*.AppImage" 2>/dev/null | wc -l)
           zip_files=$(find packages/desktop/dist -name "*.zip" 2>/dev/null | wc -l)
-          
-          echo "Found $appimage_files .AppImage files and $zip_files .zip files"
-          
+          metadata_files=$(find packages/desktop/dist -name "latest*.yml" 2>/dev/null | wc -l)
+
+          echo "Found $appimage_files .AppImage files, $zip_files .zip files, and $metadata_files latest*.yml files"
+
           if [ "$appimage_files" -eq 0 ] && [ "$zip_files" -eq 0 ]; then
             echo "Error: No build artifacts (.AppImage or .zip) found in packages/desktop/dist/"
             echo "Directory contents:"
             find packages/desktop/dist -type f 2>/dev/null || echo "Directory not found or empty"
             exit 1
           fi
-          
+
+          if [ "$metadata_files" -eq 0 ]; then
+            echo "Error: Linux build is missing updater metadata (latest*.yml)"
+            echo "Directory contents:"
+            find packages/desktop/dist -type f 2>/dev/null || echo "Directory not found or empty"
+            exit 1
+          fi
+
           echo "Build artifacts verification passed"
 
-      - name: 上传 Linux 构建产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-build
-          path: |
+      - name: 清理调试文件
+        run: find packages/desktop/dist -type f -name "builder-debug.yml" -delete
+
+      - name: 直接上传 Linux Release Assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          shopt -s nullglob
+
+          files=(
             packages/desktop/dist/*.AppImage
             packages/desktop/dist/*.zip
-            packages/desktop/dist/*.yml
-          retention-days: 30
+            packages/desktop/dist/latest*.yml
+          )
 
-  # 创建 GitHub Release
-  create-release:
-    needs: [build-windows, build-macos, build-linux]
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "Error: No Linux release assets found to upload"
+            exit 1
+          fi
+
+          echo "Uploading Linux release assets:"
+          printf '  %s\n' "${files[@]}"
+
+          gh release upload "$VERSION" \
+            "${files[@]}" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+  # 构建 Chrome 插件 ZIP（只允许从 GitHub Release 下载后上传 Chrome Web Store）
+  build-extension:
+    needs: [prepare-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0  # 获取完整的git历史
-          fetch-tags: true  # 确保获取所有tags
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
-      - name: 获取版本号和类型
-        id: version
-        run: |
-          VERSION=${GITHUB_REF#refs/tags/}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Version: $VERSION"
-
-          # 详细的版本类型判断
-          IS_PRERELEASE=false
-          VERSION_TYPE="release"
-          RELEASE_NAME_PREFIX=""
-
-          if [[ $VERSION =~ -(alpha|beta|rc) ]]; then
-            IS_PRERELEASE=true
-            VERSION_TYPE="prerelease"
-            RELEASE_NAME_PREFIX="Preview "
-            echo "🧪 Detected prerelease version"
-          elif [[ $VERSION =~ -(hotfix|patch) ]]; then
-            IS_PRERELEASE=false
-            VERSION_TYPE="hotfix"
-            RELEASE_NAME_PREFIX="Hotfix "
-            echo "🔧 Detected hotfix version"
-          else
-            IS_PRERELEASE=false
-            VERSION_TYPE="release"
-            RELEASE_NAME_PREFIX="Release "
-            echo "🚀 Detected stable release version"
-          fi
-
-          echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
-          echo "version_type=$VERSION_TYPE" >> $GITHUB_OUTPUT
-          echo "release_name_prefix=$RELEASE_NAME_PREFIX" >> $GITHUB_OUTPUT
-
-      - name: 下载所有构建产物
-        uses: actions/download-artifact@v4
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v6
         with:
-          path: ./artifacts
+          run_install: false
 
-      - name: 显示构建产物
-        run: |
-          echo "构建产物列表:"
-          find ./artifacts -type f -name "*" | sort
-
-      - name: 移除调试文件
-        run: |
-          echo "Removing debug files..."
-          find ./artifacts -type f -name "builder-debug.yml" -delete
-          echo "Final artifact list after cleaning:"
-          find ./artifacts -type f | sort
-
-      - name: 生成 Release Notes
-        id: release_notes
-        run: |
-          # 获取当前tag
-          CURRENT_TAG=${{ steps.version.outputs.version }}
-          echo "Current tag: $CURRENT_TAG"
-
-          # 获取所有tags并调试输出
-          echo "All tags (sorted):"
-          git tag --sort=-version:refname | head -10
-
-          # 改进的上一个tag获取逻辑
-          # 1. 先尝试获取所有正式版本tag (不包含预览版)
-          STABLE_TAGS=$(git tag --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
-          echo "Stable tags found: $STABLE_TAGS"
-
-          # 2. 获取所有tag (包含预览版)
-          ALL_TAGS=$(git tag --sort=-version:refname)
-
-          # 3. 根据当前tag类型选择合适的比较策略
-          PREVIOUS_TAG=""
-          if [[ $CURRENT_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            # 当前是正式版，找上一个正式版
-            PREVIOUS_TAG=$(echo "$STABLE_TAGS" | grep -v "^$CURRENT_TAG$" | head -1 || true)
-            echo "Current is stable release, previous stable tag: $PREVIOUS_TAG"
-          else
-            # 当前是预览版，找上一个任意版本
-            PREVIOUS_TAG=$(echo "$ALL_TAGS" | grep -v "^$CURRENT_TAG$" | head -1 || true)
-            echo "Current is prerelease, previous tag: $PREVIOUS_TAG"
-          fi
-
-          # 生成commit历史（处理多行和长commit）
-          COMMITS=""
-          if [ -n "$PREVIOUS_TAG" ] && git rev-parse "$PREVIOUS_TAG" >/dev/null 2>&1 && git rev-parse "$CURRENT_TAG" >/dev/null 2>&1; then
-            echo "Generating commits from $PREVIOUS_TAG to $CURRENT_TAG"
-            COMMITS=$(git log --pretty=format:"%s|%h" $PREVIOUS_TAG..$CURRENT_TAG | while IFS='|' read -r subject hash; do
-              # 截断过长的commit message（保留前80个字符）
-              if [ ${#subject} -gt 80 ]; then
-                subject="${subject:0:77}..."
-              fi
-              echo "- $subject ([${hash}](https://github.com/${{ github.repository }}/commit/${hash}))"
-            done)
-          elif git rev-parse "$CURRENT_TAG" >/dev/null 2>&1; then
-            echo "No previous tag found or invalid, showing commits for current tag"
-            COMMITS=$(git log --pretty=format:"%s|%h" --max-count=10 | while IFS='|' read -r subject hash; do
-              # 截断过长的commit message（保留前80个字符）
-              if [ ${#subject} -gt 80 ]; then
-                subject="${subject:0:77}..."
-              fi
-              echo "- $subject ([${hash}](https://github.com/${{ github.repository }}/commit/${hash}))"
-            done)
-          fi
-
-          # 检查是否有commits
-          if [ -z "$COMMITS" ]; then
-            echo "No commits found, using fallback message"
-            COMMITS="- 首次发布"
-          else
-            echo "Generated commits:"
-            echo "$COMMITS"
-          fi
-
-          # 限制commits数量（最多显示20个）
-          COMMITS_LIMITED=$(echo "$COMMITS" | head -20)
-          COMMITS_COUNT=$(echo "$COMMITS" | wc -l)
-
-          if [ $COMMITS_COUNT -gt 20 ]; then
-            COMMITS_LIMITED="$COMMITS_LIMITED
-
-          ... 以及其他 $((COMMITS_COUNT - 20)) 个提交"
-          fi
-
-          # 根据版本类型设置不同的图标和描述
-          VERSION_ICON="🚀"
-          VERSION_DESC="稳定版本"
-          STABILITY_NOTE=""
-
-          if [[ $CURRENT_TAG =~ -(alpha|beta|rc) ]]; then
-            VERSION_ICON="🧪"
-            VERSION_DESC="预览版本"
-            STABILITY_NOTE="
-
-          > ⚠️ **注意**: 这是一个预览版本，可能包含实验性功能。建议在非生产环境中使用。"
-          elif [[ $CURRENT_TAG =~ -(hotfix|patch) ]]; then
-            VERSION_ICON="🔧"
-            VERSION_DESC="紧急修复版本"
-            STABILITY_NOTE="
-
-          > 🔧 **修复版本**: 此版本主要包含重要问题的修复，建议尽快更新。"
-          fi
-
-          # 创建release notes
-          cat > release_notes.md << EOF
-          ## $VERSION_ICON Prompt Optimizer $CURRENT_TAG
-
-          **版本类型**: $VERSION_DESC$STABILITY_NOTE
-
-          ### 📦 下载
-          - **Windows**: \`PromptOptimizer-*-win-x64.exe\` (安装程序) 或 \`PromptOptimizer-*-win-x64.zip\` (便携版)
-          - **macOS**: \`PromptOptimizer-*-darwin-x64.dmg\` (安装程序) 或 \`PromptOptimizer-*-darwin-x64.zip\` (便携版)
-          - **Linux**: \`PromptOptimizer-*-linux-x86_64.AppImage\` (便携版) 或 \`PromptOptimizer-*-linux-x64.zip\` (便携版)
-
-          ### 🔧 安装说明
-          - **Windows**: 
-            - **安装程序**: 下载 \`.exe\` 文件，双击运行安装向导
-            - **便携版**: 下载 \`.zip\` 文件，解压后运行 \`PromptOptimizer.exe\`
-          - **macOS**: 
-            - **安装程序**: 下载 \`.dmg\` 文件，双击挂载后拖拽到应用程序文件夹
-            - **便携版**: 下载 \`.zip\` 文件，解压后运行 \`PromptOptimizer.app\`
-          - **Linux**: 
-            - **AppImage**: 下载 \`.AppImage\` 文件，添加执行权限后直接运行
-            - **便携版**: 下载 \`.zip\` 文件，解压后运行 \`PromptOptimizer\`
-
-          ### 📝 更新内容
-          $COMMITS_LIMITED
-
-          ### 🔗 更多信息
-          - **项目主页**: [GitHub Repository](https://github.com/${{ github.repository }})
-          - **问题反馈**: [Issues](https://github.com/${{ github.repository }}/issues)
-          - **讨论交流**: [Discussions](https://github.com/${{ github.repository }}/discussions)
-
-          ---
-          **提示**: 如果需要查看完整的提交历史，请访问项目的 [GitHub Commits](https://github.com/${{ github.repository }}/commits)
-          EOF
-
-          echo "Generated release notes:"
-          cat release_notes.md
-
-      - name: 创建 Release
-        uses: softprops/action-gh-release@v2
+      - name: 设置 Node.js 环境
+        uses: actions/setup-node@v6
         with:
-          tag_name: ${{ steps.version.outputs.version }}
-          name: ${{ steps.version.outputs.release_name_prefix }}${{ steps.version.outputs.version }}
-          body_path: release_notes.md
-          files: |
-            ./artifacts/windows-build/*
-            ./artifacts/macos-build/*
-            ./artifacts/linux-build/*
-          draft: false
-          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'pnpm'
+
+      - name: 确认发布构建环境未携带本地 env 文件
+        run: |
+          blocked_env_files=(
+            .env
+            .env.local
+            .env.production
+            .env.production.local
+          )
+
+          for file in "${blocked_env_files[@]}"; do
+            if [ -e "$file" ]; then
+              echo "Error: release extension build must not use local env file: $file"
+              exit 1
+            fi
+          done
+
+      - name: 校验 Chrome 插件与发布版本
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare-release.outputs.source_sha }}
+        run: node scripts/release-channel.js
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建 Chrome 插件
+        run: |
+          pnpm build:core
+          pnpm build:ui
+          pnpm build:ext
+
+      - name: 扫描插件产物中的敏感信息
+        run: pnpm check:extension-release-secrets
+
+      - name: 打包 Chrome 插件 ZIP
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          ZIP_NAME="PromptOptimizer-chrome-extension-${VERSION}.zip"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          test -f packages/extension/dist/manifest.json
+          (
+            cd packages/extension/dist
+            zip -r "$GITHUB_WORKSPACE/$ZIP_NAME" .
+          )
+
+          unzip -t "$ZIP_NAME"
+          ls -lh "$ZIP_NAME"
+
+      - name: 上传 Chrome 插件 Release Asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          gh release upload "$VERSION" \
+            "$ZIP_NAME" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+  publish-docker:
+    needs: [prepare-release, build-windows, build-macos, build-linux, build-extension]
+    permissions:
+      # GitHub only exposes draft releases to callers with repository write access.
+      contents: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      version: ${{ needs.prepare-release.outputs.version }}
+      source_sha: ${{ needs.prepare-release.outputs.source_sha }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      ALIYUN_USERNAME: ${{ secrets.ALIYUN_USERNAME }}
+      ALIYUN_PASSWORD: ${{ secrets.ALIYUN_PASSWORD }}
+
+  publish-release:
+    needs: [prepare-release, publish-docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '.node-version'
+
+      - name: Recheck publication state on retries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare-release.outputs.source_sha }}
+          REQUIRE_DRAFT: 'true'
+        run: node scripts/release-channel.js --check-state
+
+      - name: 发布 Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+        run: |
+          gh release edit "$VERSION" \
+            --repo "${{ github.repository }}" \
+            --draft=false \
+            --latest="$([ "$IS_PRERELEASE" = "true" ] && echo false || echo true)" \
+            --title "$VERSION" \
+            --prerelease="$IS_PRERELEASE"
+
+      - name: 验证 Release 元数据
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          RELEASE_JSON=$(gh release view "$VERSION" \
+            --repo "${{ github.repository }}" \
+            --json name,body,url,assets,isDraft,isPrerelease)
+
+          echo "Release metadata:"
+          echo "$RELEASE_JSON"
+
+          EXPECTED_NAME="$VERSION"
+          RELEASE_NAME=$(echo "$RELEASE_JSON" | jq -r '.name')
+          RELEASE_BODY=$(echo "$RELEASE_JSON" | jq -r '.body')
+          RELEASE_IS_DRAFT=$(echo "$RELEASE_JSON" | jq -r '.isDraft')
+          RELEASE_IS_PRERELEASE=$(echo "$RELEASE_JSON" | jq -r '.isPrerelease')
+          RELEASE_ASSET_NAMES=$(echo "$RELEASE_JSON" | jq -r '.assets[].name')
+          WINDOWS_X64_BLOCKMAP_COUNT=$(echo "$RELEASE_ASSET_NAMES" | grep -Ec '^PromptOptimizer-.*-win-x64\.exe\.blockmap$' || true)
+          WINDOWS_ARM64_BLOCKMAP_COUNT=$(echo "$RELEASE_ASSET_NAMES" | grep -Ec '^PromptOptimizer-.*-win-arm64\.exe\.blockmap$' || true)
+          MAC_ZIP_BLOCKMAP_COUNT=$(echo "$RELEASE_ASSET_NAMES" | grep -Ec '^PromptOptimizer-.*-mac-.*\.zip\.blockmap$' || true)
+          EXTENSION_ZIP_COUNT=$(echo "$RELEASE_ASSET_NAMES" | grep -Ec '^PromptOptimizer-chrome-extension-v?[0-9]+\.[0-9]+\.[0-9]+.*\.zip$' || true)
+
+          if [ "$RELEASE_NAME" != "$EXPECTED_NAME" ]; then
+            echo "Release name mismatch: expected '$EXPECTED_NAME', got '$RELEASE_NAME'"
+            exit 1
+          fi
+
+          if [ "$RELEASE_IS_DRAFT" != "false" ]; then
+            echo "Release should be published, but is still a draft"
+            exit 1
+          fi
+
+          if [ -z "$RELEASE_BODY" ] || [ "$RELEASE_BODY" = "null" ]; then
+            echo "Release body is empty"
+            exit 1
+          fi
+
+          if [ "$RELEASE_IS_PRERELEASE" != "${{ needs.prepare-release.outputs.is_prerelease }}" ]; then
+            echo "Release channel metadata does not match the validated version"
+            exit 1
+          fi
+
+          if [ "$WINDOWS_X64_BLOCKMAP_COUNT" -lt 1 ] || [ "$WINDOWS_ARM64_BLOCKMAP_COUNT" -lt 1 ]; then
+            echo "Release is missing Windows x64 or arm64 differential-update blockmap assets"
+            echo "$RELEASE_ASSET_NAMES"
+            exit 1
+          fi
+
+          if [ "$MAC_ZIP_BLOCKMAP_COUNT" -lt 1 ]; then
+            echo "Release is missing macOS zip blockmap assets for differential updates"
+            echo "$RELEASE_ASSET_NAMES"
+            exit 1
+          fi
+
+          if [ "$EXTENSION_ZIP_COUNT" -lt 1 ]; then
+            echo "Release is missing Chrome extension zip asset"
+            echo "$RELEASE_ASSET_NAMES"
+            exit 1
+          fi

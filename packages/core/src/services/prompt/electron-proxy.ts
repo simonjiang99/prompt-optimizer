@@ -1,10 +1,15 @@
+import { runIpcStream } from '../../utils/ipc-stream';
 import {
   IPromptService,
   OptimizationRequest,
+  MessageOptimizationRequest,
   StreamHandlers,
+  CustomConversationRequest,
 } from './types';
 import { PromptRecord } from '../history/types';
+import type { ImageInputRef } from '../image/types';
 import { safeSerializeForIPC } from '../../utils/ipc-serialization';
+import { ServiceDependencyError } from './errors';
 
 // Helper function to check if running in Electron renderer process
 function isRunningInElectron(): boolean {
@@ -20,16 +25,9 @@ export class ElectronPromptServiceProxy implements IPromptService {
     if (!isRunningInElectron() || !(window as any).electronAPI?.prompt) {
       // The `prompt` property will be added to the electronAPI in the desktop package's preload script.
       // This error indicates a potential mismatch between frontend expectations and the preload script's exposure.
-      throw new Error('Electron Prompt API is not available in this environment.');
+      throw new ServiceDependencyError('ElectronPromptAPI', 'Electron Prompt API is not available in this environment.');
     }
     return (window as any).electronAPI.prompt;
-  }
-
-  private get ipc() {
-    if (!isRunningInElectron() || !(window as any).electronAPI) {
-      throw new Error('Electron API is not available in this environment.');
-    }
-    return (window as any).electronAPI;
   }
 
   async optimizePrompt(request: OptimizationRequest): Promise<string> {
@@ -38,22 +36,38 @@ export class ElectronPromptServiceProxy implements IPromptService {
     return this.api.optimizePrompt(safeRequest);
   }
 
+  async optimizeMessage(request: MessageOptimizationRequest): Promise<string> {
+    // 自动序列化，防止Vue响应式对象IPC传递错误
+    const safeRequest = safeSerializeForIPC(request);
+    return this.api.optimizeMessage(safeRequest);
+  }
+
   async iteratePrompt(
     originalPrompt: string,
     lastOptimizedPrompt: string,
     iterateInput: string,
     modelKey: string,
-    templateId?: string
+    templateId?: string,
+    contextData?: {
+      inputImages?: ImageInputRef[];
+      messages?: any[];
+      selectedMessageId?: string;
+      variables?: Record<string, string>;
+      tools?: any[];
+    }
   ): Promise<string> {
-    return this.api.iteratePrompt(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId);
+    const safeContextData = contextData ? safeSerializeForIPC(contextData) : undefined;
+    return this.api.iteratePrompt(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, safeContextData);
   }
 
   async testPrompt(
     systemPrompt: string,
     userPrompt: string,
-    modelKey: string
+    modelKey: string,
+    inputImages?: ImageInputRef[]
   ): Promise<string> {
-    return this.api.testPrompt(systemPrompt, userPrompt, modelKey);
+    const safeInputImages = inputImages ? safeSerializeForIPC(inputImages) : undefined;
+    return this.api.testPrompt(systemPrompt, userPrompt, modelKey, safeInputImages);
   }
 
   async getHistory(): Promise<PromptRecord[]> {
@@ -67,37 +81,15 @@ export class ElectronPromptServiceProxy implements IPromptService {
   // Streaming methods are complex over IPC and are not implemented in the proxy for now.
   // They would require event-based communication rather than a simple invoke/handle.
   async optimizePromptStream(request: OptimizationRequest, callbacks: StreamHandlers): Promise<void> {
-    const streamId = `opt-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    // 自动序列化，防止Vue响应式对象IPC传递错误
+    const safeRequest = safeSerializeForIPC(request);
+    await runIpcStream(callbacks, handlers => this.api.optimizePromptStream(safeRequest, handlers), window.electronAPI?.cancelStream);
+  }
 
-    const tokenHandler = (token: string) => callbacks.onToken(token);
-    const reasoningTokenHandler = (token: string) => callbacks.onReasoningToken?.(token);
-    const finishHandler = () => {
-      cleanup();
-      callbacks.onComplete();
-    };
-    const errorHandler = (error: string) => {
-      cleanup();
-      callbacks.onError(new Error(error));
-    };
-
-    const cleanup = () => {
-      this.ipc.off(`stream-token-${streamId}`, tokenHandler);
-      this.ipc.off(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-      this.ipc.off(`stream-finish-${streamId}`, finishHandler);
-      this.ipc.off(`stream-error-${streamId}`, errorHandler);
-    };
-
-    this.ipc.on(`stream-token-${streamId}`, tokenHandler);
-    this.ipc.on(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-    this.ipc.on(`stream-finish-${streamId}`, finishHandler);
-    this.ipc.on(`stream-error-${streamId}`, errorHandler);
-
-    try {
-      await this.api.optimizePromptStream(request, streamId);
-    } catch (error) {
-      cleanup();
-      callbacks.onError(error as Error);
-    }
+  async optimizeMessageStream(request: MessageOptimizationRequest, callbacks: StreamHandlers): Promise<void> {
+    // 自动序列化，防止Vue响应式对象IPC传递错误
+    const safeRequest = safeSerializeForIPC(request);
+    await runIpcStream(callbacks, handlers => this.api.optimizeMessageStream(safeRequest, handlers), window.electronAPI?.cancelStream);
   }
 
   async iteratePromptStream(
@@ -106,77 +98,35 @@ export class ElectronPromptServiceProxy implements IPromptService {
     iterateInput: string,
     modelKey: string,
     callbacks: StreamHandlers,
-    templateId?: string
-  ): Promise<void> {
-    const streamId = `iter-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-    const tokenHandler = (token: string) => callbacks.onToken(token);
-    const reasoningTokenHandler = (token: string) => callbacks.onReasoningToken?.(token);
-    const finishHandler = () => {
-      cleanup();
-      callbacks.onComplete();
-    };
-    const errorHandler = (error: string) => {
-      cleanup();
-      callbacks.onError(new Error(error));
-    };
-
-    const cleanup = () => {
-      this.ipc.off(`stream-token-${streamId}`, tokenHandler);
-      this.ipc.off(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-      this.ipc.off(`stream-finish-${streamId}`, finishHandler);
-      this.ipc.off(`stream-error-${streamId}`, errorHandler);
-    };
-
-    this.ipc.on(`stream-token-${streamId}`, tokenHandler);
-    this.ipc.on(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-    this.ipc.on(`stream-finish-${streamId}`, finishHandler);
-    this.ipc.on(`stream-error-${streamId}`, errorHandler);
-
-    try {
-      await this.api.iteratePromptStream(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, streamId);
-    } catch (error) {
-      cleanup();
-      callbacks.onError(error as Error);
+    templateId?: string,
+    contextData?: {
+      messages?: any[];
+      selectedMessageId?: string;
+      variables?: Record<string, string>;
+      tools?: any[];
     }
+  ): Promise<void> {
+    const safeContextData = contextData ? safeSerializeForIPC(contextData) : undefined;
+    await runIpcStream(callbacks, handlers => this.api.iteratePromptStream(originalPrompt, lastOptimizedPrompt, iterateInput, modelKey, templateId, handlers, safeContextData), window.electronAPI?.cancelStream);
   }
 
   async testPromptStream(
     systemPrompt: string,
     userPrompt: string,
     modelKey: string,
+    callbacks: StreamHandlers,
+    inputImages?: ImageInputRef[]
+  ): Promise<void> {
+    const safeInputImages = inputImages ? safeSerializeForIPC(inputImages) : undefined;
+    await runIpcStream(callbacks, handlers => this.api.testPromptStream(systemPrompt, userPrompt, modelKey, handlers, safeInputImages), window.electronAPI?.cancelStream);
+  }
+
+  async testCustomConversationStream(
+    request: CustomConversationRequest,
     callbacks: StreamHandlers
   ): Promise<void> {
-    const streamId = `test-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-    const tokenHandler = (token: string) => callbacks.onToken(token);
-    const reasoningTokenHandler = (token: string) => callbacks.onReasoningToken?.(token);
-    const finishHandler = () => {
-      cleanup();
-      callbacks.onComplete();
-    };
-    const errorHandler = (error: string) => {
-      cleanup();
-      callbacks.onError(new Error(error));
-    };
-
-    const cleanup = () => {
-      this.ipc.off(`stream-token-${streamId}`, tokenHandler);
-      this.ipc.off(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-      this.ipc.off(`stream-finish-${streamId}`, finishHandler);
-      this.ipc.off(`stream-error-${streamId}`, errorHandler);
-    };
-
-    this.ipc.on(`stream-token-${streamId}`, tokenHandler);
-    this.ipc.on(`stream-reasoning-token-${streamId}`, reasoningTokenHandler);
-    this.ipc.on(`stream-finish-${streamId}`, finishHandler);
-    this.ipc.on(`stream-error-${streamId}`, errorHandler);
-
-    try {
-      await this.api.testPromptStream(systemPrompt, userPrompt, modelKey, streamId);
-    } catch (error) {
-      cleanup();
-      callbacks.onError(error as Error);
-    }
+    // 自动序列化，防止Vue响应式对象IPC传递错误
+    const safeRequest = safeSerializeForIPC(request);
+    await runIpcStream(callbacks, handlers => this.api.testCustomConversationStream(safeRequest, handlers), window.electronAPI?.cancelStream);
   }
-} 
+}

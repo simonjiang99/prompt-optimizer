@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { PreferenceService } from '../../../src/services/preference/service';
 import { MemoryStorageProvider } from '../../../src/services/storage/memoryStorageProvider';
+import { FUNCTION_MODEL_KEYS } from '../../../src/constants/storage-keys';
 
 describe('PreferenceService Import/Export', () => {
   let preferenceService: PreferenceService;
@@ -16,6 +17,17 @@ describe('PreferenceService Import/Export', () => {
   });
 
   describe('exportData', () => {
+    it('exports persisted UI settings after reopening without requiring earlier reads', async () => {
+      await preferenceService.set('app:settings:ui:theme-id', 'dark');
+      await preferenceService.set(FUNCTION_MODEL_KEYS.EVALUATION_MODEL, 'judge');
+      await preferenceService.set(FUNCTION_MODEL_KEYS.IMAGE_RECOGNITION_MODEL, 'vision');
+      const reopened = new PreferenceService(storageProvider);
+      expect(await reopened.exportData()).toEqual({
+        'app:settings:ui:theme-id': 'dark',
+        [FUNCTION_MODEL_KEYS.EVALUATION_MODEL]: 'judge',
+        [FUNCTION_MODEL_KEYS.IMAGE_RECOGNITION_MODEL]: 'vision',
+      });
+    });
     it('should export all preferences', async () => {
       // 设置一些偏好设置
       await preferenceService.set('app:settings:ui:theme-id', 'dark');
@@ -40,14 +52,27 @@ describe('PreferenceService Import/Export', () => {
     });
 
     it('should handle export error gracefully', async () => {
-      // 模拟getAll错误
-      vi.spyOn(preferenceService, 'getAll').mockRejectedValue(new Error('Storage error'));
+      vi.spyOn(storageProvider, 'getItem').mockRejectedValue(new Error('Storage error'));
 
       await expect(preferenceService.exportData()).rejects.toThrow('Failed to export preference data');
     });
   });
 
   describe('importData', () => {
+    it('restores function model settings from exported backups, including automatic evaluation selection', async () => {
+      await preferenceService.set(FUNCTION_MODEL_KEYS.EVALUATION_MODEL, 'custom-evaluation');
+      await preferenceService.set(FUNCTION_MODEL_KEYS.IMAGE_RECOGNITION_MODEL, 'vision-model');
+      await preferenceService.set(FUNCTION_MODEL_KEYS.VIDEO_UNDERSTANDING_MODEL, 'video-model');
+      const destination = new PreferenceService(new MemoryStorageProvider());
+      await destination.importData(await preferenceService.exportData());
+      expect(await destination.get(FUNCTION_MODEL_KEYS.EVALUATION_MODEL, '')).toBe('custom-evaluation');
+      expect(await destination.get(FUNCTION_MODEL_KEYS.IMAGE_RECOGNITION_MODEL, '')).toBe('vision-model');
+      expect(await destination.get(FUNCTION_MODEL_KEYS.VIDEO_UNDERSTANDING_MODEL, '')).toBe('video-model');
+
+      await preferenceService.set(FUNCTION_MODEL_KEYS.EVALUATION_MODEL, '');
+      await destination.importData(await preferenceService.exportData());
+      expect(await destination.get(FUNCTION_MODEL_KEYS.EVALUATION_MODEL, 'missing')).toBe('');
+    });
     it('should import valid preferences', async () => {
       const importData = {
         'app:settings:ui:theme-id': 'light',
@@ -96,18 +121,17 @@ describe('PreferenceService Import/Export', () => {
       expect(await preferenceService.get('malicious-key', null)).toBe(null);
     });
 
-    it('should skip invalid values', async () => {
+    it('rejects malformed supported values before writing any settings', async () => {
       const importData = {
         'app:settings:ui:theme-id': 'dark', // 有效值
         'app:settings:ui:preferred-language': 123, // 无效值（非字符串）
         'app:selected-optimize-model': 'openai' // 有效值
       };
 
-      await expect(preferenceService.importData(importData)).resolves.not.toThrow();
+      await expect(preferenceService.importData(importData)).rejects.toThrow('Invalid preference data format');
 
-      // 验证有效值被导入
-      expect(await preferenceService.get('app:settings:ui:theme-id', null)).toBe('dark');
-      expect(await preferenceService.get('app:selected-optimize-model', null)).toBe('openai');
+      expect(await preferenceService.get('app:settings:ui:theme-id', null)).toBe(null);
+      expect(await preferenceService.get('app:selected-optimize-model', null)).toBe(null);
 
       // 验证无效值被跳过
       expect(await preferenceService.get('app:settings:ui:preferred-language', null)).toBe(null);
@@ -127,24 +151,23 @@ describe('PreferenceService Import/Export', () => {
       expect(await preferenceService.get('app:settings:ui:preferred-language', null)).toBe('zh-CN');
     });
 
-    it('should skip values with control characters', async () => {
+    it('rejects supported values with control characters before writing', async () => {
       const importData = {
         'app:settings:ui:theme-id': 'dark', // 有效值
         'app:settings:ui:preferred-language': 'zh-CN\x00\x01', // 包含控制字符的值
         'app:selected-optimize-model': 'openai' // 有效值
       };
 
-      await expect(preferenceService.importData(importData)).resolves.not.toThrow();
+      await expect(preferenceService.importData(importData)).rejects.toThrow('Invalid preference data format');
 
-      // 验证有效值被导入
-      expect(await preferenceService.get('app:settings:ui:theme-id', null)).toBe('dark');
-      expect(await preferenceService.get('app:selected-optimize-model', null)).toBe('openai');
+      expect(await preferenceService.get('app:settings:ui:theme-id', null)).toBe(null);
+      expect(await preferenceService.get('app:selected-optimize-model', null)).toBe(null);
 
       // 验证包含控制字符的值被跳过
       expect(await preferenceService.get('app:settings:ui:preferred-language', null)).toBe(null);
     });
 
-    it('should handle import errors gracefully', async () => {
+    it('reports setting write failures to the caller', async () => {
       const importData = {
         'app:settings:ui:theme-id': 'dark'
       };
@@ -152,8 +175,7 @@ describe('PreferenceService Import/Export', () => {
       // 模拟set错误
       vi.spyOn(preferenceService, 'set').mockRejectedValue(new Error('Set error'));
 
-      // 应该不抛出错误，只是记录失败
-      await expect(preferenceService.importData(importData)).resolves.not.toThrow();
+      await expect(preferenceService.importData(importData)).rejects.toThrow('Failed to import 1 preference setting');
     });
   });
 
@@ -168,14 +190,14 @@ describe('PreferenceService Import/Export', () => {
       expect(await preferenceService.validateData(validData)).toBe(true);
     });
 
-    it('should accept numeric and boolean values (converted to string)', async () => {
+    it('rejects numeric and boolean values for supported string settings', async () => {
       const validData = {
         'app:settings:ui:theme-id': 'dark',
         'app:settings:ui:preferred-language': 123,
         'app:selected-optimize-model': true
       };
 
-      expect(await preferenceService.validateData(validData)).toBe(true);
+      expect(await preferenceService.validateData(validData)).toBe(false);
     });
 
     it('should reject invalid data formats', async () => {
@@ -214,7 +236,7 @@ describe('PreferenceService Import/Export', () => {
         'app:settings:ui:theme-id': longValue
       };
 
-      await expect(preferenceService.importData(importData)).resolves.not.toThrow();
+      await expect(preferenceService.importData(importData)).rejects.toThrow('Invalid preference data format');
 
       // 验证长值被跳过
       expect(await preferenceService.get('app:settings:ui:theme-id', null)).toBe(null);
@@ -227,8 +249,7 @@ describe('PreferenceService Import/Export', () => {
 
       await expect(preferenceService.importData(importData)).resolves.not.toThrow();
 
-      // 验证空键名被跳过
-      expect(await preferenceService.get('', null)).toBe(null);
+      await expect(preferenceService.get('', null)).rejects.toThrow('Invalid preference key');
     });
   });
 });

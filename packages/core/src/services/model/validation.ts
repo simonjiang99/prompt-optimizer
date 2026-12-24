@@ -1,43 +1,39 @@
-import { advancedParameterDefinitions, AdvancedParameterDefinition } from './advancedParameterDefinitions';
+import { advancedParameterDefinitions, AdvancedParameterDefinition } from './advancedParameterDefinitions'
+import type { UnifiedParameterDefinition } from './parameter-schema'
+import type { TextModelConfig } from './types'
+import type { ITextAdapterRegistry } from '../llm/types'
+import { ModelConfigError } from '../llm/errors'
+import {
+  getTextModelConfigIdentity,
+  hasTextModelMetadataIdentityMismatch,
+  resolveTextModelParameterDefinitions
+} from './metadata-resolver'
+import {
+  validateOverrides,
+  type ParameterValidationError,
+  type ParameterValidationWarning
+} from './parameter-utils'
 
-// 危险参数黑名单
-const DANGEROUS_PARAMS = [
-  'eval', 'exec', 'function', 'script', 'code',
-  'apiKey', 'api_key', 'secret', 'password', 'credentials',
-  'authorization', 'baseURL', 'base_url', 'endpoint', 'url',
-  '__proto__', 'constructor', 'prototype', 'require', 'import'
-];
-
-export interface ValidationResult {
-  isValid: boolean;
-  errors: ValidationError[];
-  warnings: ValidationWarning[];
+export interface LLMValidationResult {
+  isValid: boolean
+  errors: ValidationError[]
+  warnings: ValidationWarning[]
 }
 
 export interface ValidationError {
-  parameterName: string;
-  parameterValue: any;
-  message: string;
-  expectedType?: string;
-  expectedRange?: string;
+  parameterName: string
+  parameterValue: any
+  message: string
+  expectedType?: string
+  expectedRange?: string
 }
 
 export interface ValidationWarning {
-  parameterName: string;
-  parameterValue: any;
-  message: string;
+  parameterName: string
+  parameterValue: any
+  message: string
 }
 
-
-
-/**
- * 检查参数是否在危险黑名单中
- */
-function isDangerousParameter(paramName: string): boolean {
-  return DANGEROUS_PARAMS.some(dangerous => 
-    paramName.toLowerCase().includes(dangerous.toLowerCase())
-  );
-}
 
 /**
  * 验证llmParams中的已知参数（增强安全版本）
@@ -45,143 +41,32 @@ function isDangerousParameter(paramName: string): boolean {
 export function validateLLMParams(
   llmParams: Record<string, any> | undefined,
   provider: string
-): ValidationResult {
-  const result: ValidationResult = {
+): LLMValidationResult {
+  const result: LLMValidationResult = {
     isValid: true,
     errors: [],
     warnings: []
-  };
+  }
 
   if (!llmParams) {
-    return result;
+    return result
   }
 
-  // 获取该提供商支持的参数定义
-  const supportedParams = advancedParameterDefinitions.filter(
-    def => def.appliesToProviders.includes(provider)
-  );
+  const schema = getSupportedParameters(provider).map(mapAdvancedDefinitionToUnified)
+  const validationResult = validateOverrides({
+    schema,
+    overrides: llmParams,
+    allowUnknown: true
+  })
 
-  // 验证每个已知参数
-  for (const [paramName, paramValue] of Object.entries(llmParams)) {
-    // 首先检查危险参数
-    if (isDangerousParameter(paramName)) {
-      result.isValid = false;
-      result.errors.push({
-        parameterName: paramName,
-        parameterValue: paramValue,
-        message: `Parameter '${paramName}' is potentially dangerous and not allowed for security reasons.`
-      });
-      continue;
-    }
-
-    const paramDef = supportedParams.find(def => def.name === paramName);
-    
-    if (!paramDef) {
-      // 未知参数警告 - 统一使用黑名单机制
-      // 对于个人化前端应用，未知参数不应该导致验证失败，只产生警告
-      result.warnings.push({
-        parameterName: paramName,
-        parameterValue: paramValue,
-        message: `Parameter '${paramName}' is not defined in parameter specifications for ${provider}. It will be passed to the SDK but may not be supported or could cause issues.`
-      });
-      continue;
-    }
-
-    // 验证参数类型和范围
-    const validation = validateSingleParameter(paramValue, paramDef);
-    if (!validation.isValid) {
-      result.isValid = false;
-      result.errors.push({
-        parameterName: paramName,
-        parameterValue: paramValue,
-        message: validation.message!,
-        expectedType: paramDef.type,
-        expectedRange: getExpectedRange(paramDef)
-      });
-    }
+  if (validationResult.errors.length > 0) {
+    result.isValid = false
   }
 
-  return result;
-}
+  result.errors = validationResult.errors.map(mapValidationError)
+  result.warnings = validationResult.warnings.map(mapValidationWarning)
 
-function validateSingleParameter(
-  value: any, 
-  def: AdvancedParameterDefinition
-): { isValid: boolean; message?: string } {
-  // Special validation: stopSequences should be string array (although type is defined as string, but actually is array)
-  if (def.name === 'stopSequences') {
-    if (!Array.isArray(value)) {
-      return {
-        isValid: false,
-        message: `Parameter 'stopSequences' should be a string array, but received ${typeof value}`
-      };
-    }
-    
-    if (!value.every(item => typeof item === 'string')) {
-      return {
-        isValid: false,
-        message: `Parameter 'stopSequences' array should only contain strings`
-      };
-    }
-    
-    // Skip regular type check for stopSequences
-    return { isValid: true };
-  }
-
-  // Type validation
-  if (!validateType(value, def.type)) {
-    return {
-      isValid: false,
-      message: `Parameter '${def.name}' should be of type ${def.type}, but received ${typeof value}`
-    };
-  }
-
-  // Numeric range validation
-  if (def.type === 'number' || def.type === 'integer') {
-    if (def.minValue !== undefined && value < def.minValue) {
-      return {
-        isValid: false,
-        message: `Parameter '${def.name}' value ${value} is less than minimum value ${def.minValue}`
-      };
-    }
-    
-    if (def.maxValue !== undefined && value > def.maxValue) {
-      return {
-        isValid: false,
-        message: `Parameter '${def.name}' value ${value} is greater than maximum value ${def.maxValue}`
-      };
-    }
-  }
-
-  return { isValid: true };
-}
-
-function validateType(value: any, expectedType: string): boolean {
-  switch (expectedType) {
-    case 'number':
-      return typeof value === 'number' && !isNaN(value);
-    case 'integer':
-      return typeof value === 'number' && Number.isInteger(value);
-    case 'string':
-      return typeof value === 'string';
-    case 'boolean':
-      return typeof value === 'boolean';
-    default:
-      return true;
-  }
-}
-
-function getExpectedRange(def: AdvancedParameterDefinition): string {
-  if (def.type === 'number' || def.type === 'integer') {
-    if (def.minValue !== undefined && def.maxValue !== undefined) {
-      return `${def.minValue} - ${def.maxValue}`;
-    } else if (def.minValue !== undefined) {
-      return `>= ${def.minValue}`;
-    } else if (def.maxValue !== undefined) {
-      return `<= ${def.maxValue}`;
-    }
-  }
-  return '';
+  return result
 }
 
 /**
@@ -190,5 +75,156 @@ function getExpectedRange(def: AdvancedParameterDefinition): string {
 export function getSupportedParameters(provider: string): AdvancedParameterDefinition[] {
   return advancedParameterDefinitions.filter(
     def => def.appliesToProviders.includes(provider)
-  );
-} 
+  )
+}
+
+function mapAdvancedDefinitionToUnified(def: AdvancedParameterDefinition): UnifiedParameterDefinition {
+  const base: UnifiedParameterDefinition = {
+    name: def.name,
+    labelKey: def.labelKey,
+    descriptionKey: def.descriptionKey,
+    type: def.type,
+    defaultValue: def.defaultValue,
+    minValue: def.minValue,
+    maxValue: def.maxValue,
+    step: def.step,
+    unit: (def as any).unit,
+    unitKey: def.unitKey
+  }
+
+  if (def.name === 'stopSequences') {
+    base.tags = [...(base.tags ?? []), 'string-array']
+  }
+
+  return base
+}
+
+function mapValidationError(error: ParameterValidationError): ValidationError {
+  return {
+    parameterName: error.parameterName,
+    parameterValue: error.parameterValue,
+    message: error.message,
+    expectedType: error.expectedType,
+    expectedRange: error.expectedRange
+  }
+}
+
+function mapValidationWarning(warning: ParameterValidationWarning): ValidationWarning {
+  return {
+    parameterName: warning.parameterName,
+    parameterValue: warning.parameterValue,
+    message: warning.message
+  }
+}
+
+/**
+ * Pure read-only validation of a TextModelConfig (used by both ModelManager persistence
+ * and LLMService in-memory draft connection tests so test-time and save-time rules match).
+ */
+export function validateTextModelConfig(
+  config: TextModelConfig,
+  options?: {
+    previousConfig?: TextModelConfig
+    registry?: ITextAdapterRegistry
+  }
+): void {
+  const previousConfig = options?.previousConfig
+  const registry = options?.registry
+  const errors: string[] = []
+
+  if (!config.id) {
+    errors.push('Missing configuration id')
+  }
+  if (!config.name) {
+    errors.push('Missing model name (name)')
+  }
+  if (!config.providerMeta || !config.providerMeta.id) {
+    errors.push('Missing or invalid provider metadata (providerMeta)')
+  }
+  if (!config.modelMeta || !config.modelMeta.id) {
+    errors.push('Missing or invalid model metadata (modelMeta)')
+  }
+  if (hasTextModelMetadataIdentityMismatch(config.providerMeta, config.modelMeta)) {
+    errors.push(
+      `Provider/model metadata mismatch: providerMeta.id '${config.providerMeta?.id}' does not match modelMeta.providerId '${config.modelMeta?.providerId}'`
+    )
+  }
+  if (config.providerId && config.providerMeta?.id && config.providerId !== config.providerMeta.id) {
+    errors.push(
+      `Provider identity mismatch: providerId '${config.providerId}' does not match providerMeta.id '${config.providerMeta.id}'`
+    )
+  }
+  if (config.modelId && config.modelMeta?.id && config.modelId !== config.modelMeta.id) {
+    errors.push(
+      `Model identity mismatch: modelId '${config.modelId}' does not match modelMeta.id '${config.modelMeta.id}'`
+    )
+  }
+  if (!config.connectionConfig) {
+    errors.push('Missing connection configuration (connectionConfig)')
+  }
+
+  if (
+    config.paramOverrides !== undefined &&
+    (typeof config.paramOverrides !== 'object' ||
+      config.paramOverrides === null ||
+      Array.isArray(config.paramOverrides))
+  ) {
+    errors.push('paramOverrides must be an object')
+  }
+  if (
+    config.customParamOverrides !== undefined &&
+    (typeof config.customParamOverrides !== 'object' ||
+      config.customParamOverrides === null ||
+      Array.isArray(config.customParamOverrides))
+  ) {
+    errors.push('customParamOverrides must be an object')
+  }
+
+  const identity = getTextModelConfigIdentity(config)
+  const previousIdentity = previousConfig && getTextModelConfigIdentity(previousConfig)
+  const sameModel =
+    !!identity &&
+    !!previousIdentity &&
+    identity.providerId === previousIdentity.providerId &&
+    identity.modelId === previousIdentity.modelId
+  const schema =
+    registry && identity
+      ? resolveTextModelParameterDefinitions({
+          ...identity,
+          connectionConfig: config.connectionConfig,
+          savedDefinitions: config.modelMeta?.parameterDefinitions ?? [],
+          registry
+        })
+      : config.modelMeta?.parameterDefinitions ?? []
+  const validation = validateOverrides({
+    schema,
+    overrides: config.paramOverrides,
+    customOverrides: config.customParamOverrides,
+    allowUnknown: true
+  })
+
+  if (validation.errors.length > 0) {
+    validation.errors.forEach((error) => {
+      if (
+        sameModel &&
+        schema.some((definition) => definition.name === error.parameterName) &&
+        Object.prototype.hasOwnProperty.call(previousConfig?.paramOverrides ?? {}, error.parameterName) &&
+        JSON.stringify(previousConfig?.paramOverrides?.[error.parameterName]) ===
+          JSON.stringify(error.parameterValue)
+      ) {
+        return
+      }
+      errors.push(`Parameter ${error.parameterName}: ${error.message}`)
+    })
+  }
+
+  if (validation.warnings.length > 0) {
+    validation.warnings.forEach((warning) => {
+      console.warn(`[ModelManager] ${warning.message}`)
+    })
+  }
+
+  if (errors.length > 0) {
+    throw new ModelConfigError('Invalid TextModelConfig: ' + errors.join(', '))
+  }
+}

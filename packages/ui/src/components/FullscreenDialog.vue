@@ -1,31 +1,27 @@
 <template>
-  <Teleport to="body">
-    <div v-if="modelValue" 
-         class="fixed inset-0 theme-mask z-[60] flex items-center justify-center overflow-y-auto"
-         @click="onBackdropClick">
-      <div class="relative theme-manager-container min-h-[80vh] h-[90vh] w-[90vw] m-4 flex flex-col">
-        <!-- 标题栏 -->
-        <div class="flex items-center justify-between p-4 border-b theme-manager-border flex-none">
-          <h3 class="text-lg font-semibold theme-manager-text">{{ title }}</h3>
-          <button
-            @click="close"
-            class="theme-manager-text-secondary hover:theme-manager-text transition-colors text-xl"
-          >
-            ×
-          </button>
-        </div>
-        
-        <!-- 内容区域 -->
-        <div class="flex-1 min-h-0 p-4">
-          <slot></slot>
-        </div>
-      </div>
-    </div>
-  </Teleport>
+  <NModal
+    v-model:show="localVisible"
+    preset="card"
+    :title="title"
+    :size="size"
+    :segmented="{ content: true }"
+    class="fullscreen-dialog-modal"
+    style="width: 90vw; height: 90vh; max-width: 90vw; max-height: 90vh;"
+    :mask-closable="true"
+    transform-origin="center"
+    content-style="height: 100%; display: flex; flex-direction: column; min-height: 0;"
+  >
+    <NFlex vertical class="fullscreen-dialog-content">
+      <slot></slot>
+    </NFlex>
+  </NModal>
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { computed, type PropType } from 'vue'
+
+import { NFlex } from 'naive-ui'
+import NModal from './common/AdaptiveModal.vue'
 
 const props = defineProps({
   modelValue: {
@@ -35,45 +31,35 @@ const props = defineProps({
   title: {
     type: String,
     default: ''
+  },
+  size: {
+    type: String as PropType<'small' | 'medium' | 'large' | 'huge'>,
+    default: 'huge'
   }
 })
 
 const emit = defineEmits(['update:modelValue'])
 
-// 关闭弹窗
-const close = () => {
-  emit('update:modelValue', false)
-}
-
-const onBackdropClick = (event: MouseEvent) => {
-  if (event.target === event.currentTarget) {
-    close()
-  }
-}
-
-// 监听ESC键
-const handleKeyDown = (event: KeyboardEvent) => {
-  if (event.key === 'Escape' && props.modelValue) {
-    close()
-  }
-}
-
-// 挂载和卸载事件监听器
-onMounted(() => {
-  document.addEventListener('keydown', handleKeyDown)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('keydown', handleKeyDown)
+// 双向绑定
+const localVisible = computed({
+  get: () => props.modelValue,
+  set: (value: boolean) => emit('update:modelValue', value)
 })
 </script>
-
 <style scoped>
-.overflow-auto {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+:global(.fullscreen-dialog-modal.n-card:not(.adaptive-modal-page) > .n-card-header),
+:global(.fullscreen-dialog-modal.n-card:not(.adaptive-modal-page) > .n-card-content) {
+  padding: var(--ui-space-4) var(--ui-space-6);
 }
-.overflow-auto::-webkit-scrollbar {
-  display: none;
+
+:global(.fullscreen-dialog-modal.n-card:not(.adaptive-modal-page) > .n-card-content) {
+  box-sizing: border-box;
+  border-top-color: var(--ui-divider);
+}
+
+.fullscreen-dialog-content {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
 }
 </style>
