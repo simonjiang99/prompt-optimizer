@@ -119,7 +119,7 @@
       </NCard>
     </div>
 
-    <NAlert v-if="isCompact && saveError" type="error">{{ saveError }}</NAlert>
+    <NAlert v-if="saveError" type="error">{{ saveError }}</NAlert>
 
     <!-- 错误信息 -->
     <NAlert v-if="error" type="error" size="small">
@@ -164,6 +164,7 @@ import {
 
 import { useWorkspaceLayout } from '../../composables/ui/useWorkspaceLayout'
 import { useConfirmDialog } from '../../composables/ui/useConfirmDialog'
+import { isValidVariableName, PREDEFINED_VARIABLES } from '../../types/variable'
 
 const { t } = useI18n()
 const { isCompact } = useWorkspaceLayout()
@@ -252,15 +253,67 @@ const parseVariables = (data: unknown, format: 'csv' | 'txt' = 'csv'): Record<st
   throw new Error(t('variables.importer.errors.unsupportedFormat'))
 }
 
+// Quoted cells may contain commas, line breaks and doubled quotes, as in the CSV export.
+const parseCsvRows = (content: string): string[][] => {
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ''
+  let inQuotes = false
+  let quotedLength: number | null = null
+
+  const endCell = () => {
+    row.push(quotedLength === null
+      ? cell.trim()
+      : cell.slice(0, quotedLength) + cell.slice(quotedLength).trimEnd())
+    cell = ''
+    quotedLength = null
+  }
+
+  for (let i = 0; i < content.length; i++) {
+    const char = content[i]
+    if (inQuotes) {
+      if (char !== '"') {
+        cell += char
+      } else if (content[i + 1] === '"') {
+        cell += '"'
+        i++
+      } else {
+        inQuotes = false
+        quotedLength = cell.length
+      }
+    } else if (char === '"' && quotedLength === null && !cell.trim()) {
+      cell = ''
+      inQuotes = true
+    } else if (char === ',') {
+      endCell()
+    } else if (char === '\n') {
+      endCell()
+      rows.push(row)
+      row = []
+    } else {
+      cell += char
+    }
+  }
+
+  // An unclosed quote would swallow the rows after it.
+  if (inQuotes) {
+    throw new Error(t('variables.importer.errors.parseError'))
+  }
+
+  endCell()
+  rows.push(row)
+  return rows
+}
+
 const parseCsvVariables = (content: string): Record<string, string> => {
-  const lines = content.trim().split('\n')
-  if (lines.length < 2) {
+  const rows = parseCsvRows(content.trim())
+  if (rows.length < 2) {
     throw new Error(t('variables.importer.errors.csvMinRows'))
   }
   
-  const headers = lines[0].split(',').map(h => h.trim().replace(/"/g, ''))
-  const nameIndex = headers.findIndex(h => ['name', 'key', 'variable'].includes(h.toLowerCase()))
-  const valueIndex = headers.findIndex(h => ['value', 'val'].includes(h.toLowerCase()))
+  const headers = rows[0].map(h => h.trim().toLowerCase())
+  const nameIndex = headers.findIndex(h => ['name', 'key', 'variable'].includes(h))
+  const valueIndex = headers.findIndex(h => ['value', 'val'].includes(h))
   
   if (nameIndex === -1 || valueIndex === -1) {
     throw new Error(t('variables.importer.errors.csvRequiredColumns'))
@@ -268,14 +321,13 @@ const parseCsvVariables = (content: string): Record<string, string> => {
   
   const variables: Record<string, string> = {}
   
-  for (let i = 1; i < lines.length; i++) {
-    const cells = lines[i].split(',').map(c => c.trim().replace(/"/g, ''))
+  for (const cells of rows.slice(1)) {
     if (cells.length > Math.max(nameIndex, valueIndex)) {
-      const name = cells[nameIndex]
+      const name = cells[nameIndex].trim()
       const value = cells[valueIndex]
       if (name && value !== undefined) {
         // 验证变量名格式
-        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+        if (!isValidVariableName(name)) {
           throw new Error(t('variables.importer.errors.invalidVariableName', { name }))
         }
         variables[name] = value
@@ -294,18 +346,18 @@ const parseTxtVariables = (content: string): Record<string, string> => {
     const trimmedLine = line.trim()
     if (!trimmedLine || trimmedLine.startsWith('#')) continue
     
-    const separatorIndex = Math.max(
+    const separatorIndex = [
       trimmedLine.indexOf('='),
       trimmedLine.indexOf(':'),
-      trimmedLine.indexOf('\t')
-    )
+      trimmedLine.indexOf('\t'),
+    ].reduce((earliest, idx) => (idx > 0 && (earliest === -1 || idx < earliest) ? idx : earliest), -1)
     
     if (separatorIndex > 0) {
       const name = trimmedLine.substring(0, separatorIndex).trim()
       const value = trimmedLine.substring(separatorIndex + 1).trim()
-      if (name && value) {
+      if (name) {
         // 验证变量名格式
-        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+        if (!isValidVariableName(name)) {
           throw new Error(t('variables.importer.errors.invalidVariableName', { name }))
         }
         variables[name] = value
@@ -417,7 +469,7 @@ const importVariables = () => {
     }
     
     // 过滤掉预定义变量
-    const predefinedNames = ['originalPrompt', 'lastOptimizedPrompt', 'iterateInput', 'currentPrompt', 'userQuestion', 'conversationContext', 'toolsContext']
+    const predefinedNames: readonly string[] = PREDEFINED_VARIABLES
     const filteredVariables: Record<string, string> = {}
     
     for (const [name, value] of Object.entries(variables)) {
