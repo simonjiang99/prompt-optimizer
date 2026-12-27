@@ -2,7 +2,7 @@ import { v4 as randomUUID } from 'uuid';
 import { jsonrepair } from 'jsonrepair';
 import { hashText } from '../../utils/portable-crypto';
 import { extractBalancedJson, extractJsonFence } from '../../utils/json-response';
-import { createDesktopRunRepository, type DesktopRun } from '../desktop-runs/repository';
+import { createDesktopRunRepository, DesktopRunRepositoryError, type DesktopRun } from '../desktop-runs/repository';
 import { createRunArchive } from '../desktop-runs/archive';
 import { createComparisonRepository } from '../text-comparison/repository';
 import { decodeTextModelSelection } from '../model/selection';
@@ -81,6 +81,7 @@ export interface RunInput {
   timeoutMs?: number;
 }
 type ActiveRun = { controller: AbortController; task: Promise<void>; state: DesktopRun };
+type RunResult = Pick<DesktopRun, 'status' | 'output' | 'error'>;
 
 export class ProductRuns {
   readonly repository;
@@ -254,11 +255,11 @@ export class ProductRuns {
       input: redactConfiguration({ ...input, request: persistedRequest, executionModels, sourceRevision: input.source?.expectedRevision }), partial: '', reasoning: '',
     };
     if (this.closing) throw new DesktopBusinessError('SOURCE_CLOSING');
-    for (const run of runs) await this.reconcile(run, true);
+    for (const run of await this.repository.list()) await this.reconcile(run, true);
     if (this.closing) throw new DesktopBusinessError('SOURCE_CLOSING');
     const persisted = await this.repository.create(state);
     if (persisted.id !== state.id) return this.get(persisted.id);
-    if (this.closing) return this.repository.update(state.id, {
+    if (this.closing) return this.finish(state, {
       status: 'cancelled', error: publicBusinessError(new DesktopBusinessError('SOURCE_CLOSING')),
     });
     const controller = new AbortController();
@@ -268,6 +269,31 @@ export class ProductRuns {
     active.task = this.execute(stage, input.kind, request, controller, state, input.timeoutMs ?? defaultTimeoutMs)
       .finally(() => { if (state.error?.code !== 'RUN_PERSISTENCE_FAILED') this.active.delete(state.id); });
     return structuredClone(state);
+  }
+
+  private async finish(state: DesktopRun, result: RunResult): Promise<DesktopRun> {
+    // A run can fit at admission but exceed the shared limit once it has output.
+    // Always recheck ownership and peer cancellation against the latest revision.
+    for (const detail of ['full', 'error', 'status'] as const) {
+      try {
+        return await this.repository.update(state.id, current => {
+          if (current.status !== 'running' || current.ownerId !== state.ownerId) return null;
+          const outcome: RunResult = current.cancelRequested
+            ? { status: 'cancelled', error: publicBusinessError(new DesktopBusinessError('RUN_CANCELLED')) }
+            : result;
+          if (detail === 'full') return { ...state, ...outcome };
+
+          const status = outcome.status === 'cancelled' ? 'cancelled' : 'failed';
+          // Even at the exact limit, dropping the two empty stream fields frees
+          // enough space to release the slot without changing the original input.
+          if (detail === 'status') return { status, partial: undefined, reasoning: undefined };
+          return { status, error: outcome.error ?? publicBusinessError(new DesktopBusinessError('RUN_STORE_FULL')) };
+        });
+      } catch (error) {
+        if (!(error instanceof DesktopRunRepositoryError) || error.code !== 'RUN_STORE_FULL') throw error;
+      }
+    }
+    throw new DesktopRunRepositoryError('RUN_STORE_FULL');
   }
 
   private async execute(stage: BusinessStage, kind: RunInput['kind'], request: Record<string, unknown>,
@@ -302,6 +328,7 @@ export class ProductRuns {
       onComplete: () => {},
       onError: error => { throw error; },
     };
+    let result: RunResult;
     try {
       let onAbort: (() => void) | undefined;
       const interrupted = new Promise<never>((_resolve, reject) => {
@@ -313,25 +340,40 @@ export class ProductRuns {
       try { output = await Promise.race([this.perform(stage, kind, request, handlers, state), interrupted]); }
       finally { if (onAbort) controller.signal.removeEventListener('abort', onAbort); }
       controller.signal.throwIfAborted();
-      state.status = 'succeeded'; state.output = output ?? state.partial;
+      result = { status: 'succeeded', output: output ?? state.partial };
     } catch (error) {
-      state.status = controller.signal.aborted ? 'cancelled' : 'failed';
-      state.error = publicBusinessError(controller.signal.aborted ? controller.signal.reason : error);
+      result = { status: controller.signal.aborted ? 'cancelled' : 'failed',
+        error: publicBusinessError(controller.signal.aborted ? controller.signal.reason : error) };
     } finally {
       clearTimeout(timer);
       clearInterval(cancellationTimer);
+    }
+    // Readers of the active run must see the same outcome as the stored run.
+    try { Object.assign(state, await this.finish(state, result)); }
+    catch {
+      Object.assign(state, result);
       state.updatedAt = Date.now();
-      try { Object.assign(state, await this.repository.update(state.id, state)); }
-      catch { state.error = publicBusinessError(new DesktopBusinessError('RUN_PERSISTENCE_FAILED')); state.status = 'failed'; }
+      state.error = publicBusinessError(new DesktopBusinessError('RUN_PERSISTENCE_FAILED'));
+      state.status = 'failed';
     }
   }
 
   private async perform(stage: BusinessStage, kind: RunInput['kind'], request: Record<string, unknown>, handlers: StreamHandlers, state?: DesktopRun): Promise<unknown> {
-    if (kind === 'extract-variables') return (await stage.service('variableExtraction')).extract(request);
-    if (kind === 'generate-variable-values') return (await stage.service('variableValues')).generate(request);
+    handlers.signal?.throwIfAborted();
+    if (kind === 'extract-variables') {
+      const service = await stage.service('variableExtraction');
+      handlers.signal?.throwIfAborted();
+      return service.extract(request);
+    }
+    if (kind === 'generate-variable-values') {
+      const service = await stage.service('variableValues');
+      handlers.signal?.throwIfAborted();
+      return service.generate(request);
+    }
     if (kind === 'model-list' || kind === 'model-test') {
       if (typeof request.modelKey !== 'string') throw new DesktopBusinessError('INVALID_MODEL_KEY');
       const service = await stage.service('llm');
+      handlers.signal?.throwIfAborted();
       if (kind === 'model-list') return service.fetchModelList(request.modelKey);
       await service.testConnection(request.modelKey); return { connected: true };
     }
@@ -341,12 +383,14 @@ export class ProductRuns {
       const config = await (await stage.service('imageModels')).getConfig(key) as { providerId: string; connectionConfig: unknown } | null;
       if (!config) throw new DesktopBusinessError('MODEL_NOT_FOUND');
       const service = await stage.service('image');
+      handlers.signal?.throwIfAborted();
       return kind === 'image-model-list' ? service.getDynamicModels(config.providerId, config.connectionConfig) : service.testConnection(config);
     }
     if (kind === 'video-model-test') {
       const configId = request.configId ?? request.modelKey;
       if (typeof configId !== 'string') throw new DesktopBusinessError('INVALID_MODEL_KEY');
       const preferences = await stage.service('settings') as unknown as IPreferenceService;
+      handlers.signal?.throwIfAborted();
       const videoService = createVideoService(preferences, (url, init) => globalThis.fetch(url, init));
       await videoService.testConnection(configId);
       return { connected: true };
@@ -359,7 +403,9 @@ export class ProductRuns {
         const tpl = await (await stage.service('templates')).getTemplate('video-prompt-from-reference') as { content: string | Array<{ content: string }> };
         prompt = typeof tpl.content === 'string' ? tpl.content : tpl.content[0]?.content ?? '';
       }
-      const response = await (await stage.service('llm')).sendVideoUnderstanding(
+      const llm = await stage.service('llm');
+      handlers.signal?.throwIfAborted();
+      const response = await llm.sendVideoUnderstanding(
         { prompt, video: request.video },
         request.modelKey,
       ) as { content?: string };
@@ -382,13 +428,15 @@ export class ProductRuns {
         model: wireModel, modelId: effective.modelId, configModelId: saved.modelId, providerId: effective.providerId,
         capabilityMode: request.capabilityMode as VideoCapabilityMode | undefined,
         prompt: request.prompt as string, params, references, configId, baseURL: effective.baseURL,
-      });
+      }, handlers.signal);
       let finished = false;
       const onAbort = () => {
         if (!finished) void videoService.cancel(taskId, configId, effective.baseURL, identity).catch(() => {});
       };
       handlers.signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        // A cancellation during create predates this listener and the provider task ID.
+        if (handlers.signal?.aborted) onAbort();
         const delays = [200, 500, 1000, 2000];
         let attempt = 0;
         while (true) {
@@ -397,6 +445,7 @@ export class ProductRuns {
           await abortableDelay(waitMs, handlers.signal);
           handlers.signal?.throwIfAborted();
           const result = await videoService.query(taskId, configId, effective.baseURL, identity);
+          handlers.signal?.throwIfAborted();
           if (state) state.partial = result.status;
           if (result.status === 'succeeded') {
             finished = true;
@@ -419,11 +468,14 @@ export class ProductRuns {
     if (kind === 'image-understand') {
       if (typeof request.modelKey !== 'string') throw new DesktopBusinessError('INVALID_MODEL_KEY');
       const modelConfig = await (await stage.service('models')).getModel(request.modelKey);
-      await (await stage.service('imageUnderstanding')).understandStream({ ...request, modelConfig }, handlers);
+      const imageUnderstanding = await stage.service('imageUnderstanding');
+      handlers.signal?.throwIfAborted();
+      await imageUnderstanding.understandStream({ ...request, modelConfig }, handlers);
       return undefined;
     }
     if (kind === 'evaluate') {
       const service = await stage.service('evaluation');
+      handlers.signal?.throwIfAborted();
       let output: unknown;
       await service.evaluateStream(request, {
         ...handlers, onComplete: (result: unknown) => { output = result; },
@@ -433,6 +485,7 @@ export class ProductRuns {
     }
     if (kind === 'image') {
       const service = await stage.service('image');
+      handlers.signal?.throwIfAborted();
       return service.generate(request);
     }
     if (kind === 'test-batch') {
@@ -446,6 +499,7 @@ export class ProductRuns {
         for (const result of results) if (result.status === 'running') result.status = 'cancelled';
       };
       handlers.signal?.addEventListener('abort', cancel, { once: true });
+      if (handlers.signal?.aborted) cancel();
       try {
         await Promise.all(candidates.map(async (candidate, index) => {
           const result = results[index];
@@ -468,6 +522,7 @@ export class ProductRuns {
       } finally { handlers.signal?.removeEventListener('abort', cancel); }
     }
     const service = await stage.service('prompt');
+    handlers.signal?.throwIfAborted();
     if (kind === 'optimize') await service.optimizePromptStream(request, handlers);
     else if (kind === 'optimize-message') await service.optimizeMessageStream(request, handlers);
     else if (kind === 'test-conversation') await service.testCustomConversationStream(request, handlers);
@@ -511,9 +566,19 @@ export class ProductRuns {
   async cancel(id: string): Promise<DesktopRun> {
     const run = await this.get(id);
     if (run.status !== 'running') return run;
-    const active = this.active.get(id);
-    await this.repository.update(id, { cancelRequested: true });
-    active?.controller.abort(new DesktopBusinessError('RUN_CANCELLED'));
+    let stored: DesktopRun;
+    try {
+      stored = await this.repository.update(id, current =>
+        current.status === 'running' && !current.cancelRequested ? { cancelRequested: true } : null);
+    } catch (error) {
+      if (!(error instanceof DesktopRunRepositoryError) || error.code !== 'RUN_STORE_FULL') throw error;
+      // Drop the two empty stream fields so cancelRequested still fits at the 32 MiB limit.
+      stored = await this.repository.update(id, current =>
+        current.status === 'running' && !current.cancelRequested
+          ? { cancelRequested: true, partial: undefined, reasoning: undefined }
+          : null, { allowOverLimit: true });
+    }
+    if (stored.status === 'running') this.active.get(id)?.controller.abort(new DesktopBusinessError('RUN_CANCELLED'));
     return this.get(id);
   }
 
@@ -525,6 +590,11 @@ export class ProductRuns {
       if (run.status !== 'succeeded' || typeof run.output !== 'string' ||
         !['optimize', 'optimize-message', 'iterate'].includes(run.kind)) throw new DesktopBusinessError('RUN_NOT_HISTORY_COMPATIBLE');
       const stage = new BusinessStage(new Map(await this.provider.getAllEntries()));
+      // A peer may have saved this run between get() and the history snapshot.
+      const stagedRuns = createDesktopRunRepository(stage);
+      const current = await stagedRuns.get(id);
+      if (current.historyChainId) return current;
+      if (current.status !== run.status) throw new DesktopBusinessError('REVISION_CONFLICT');
       const input = (run.input as { request: Record<string, unknown> }).request;
       const templateId = typeof input.templateId === 'string' ? input.templateId : '';
       let recordType: PromptRecordType = run.kind === 'optimize-message'
@@ -548,12 +618,26 @@ export class ProductRuns {
         type: recordType, timestamp: Date.now(),
         modelKey: input.modelKey, templateId, metadata: { desktopRunId: run.id },
       }) as { chainId: string };
-      const saved = await createDesktopRunRepository(stage).update(id, { saved: true, historyChainId: chain.chainId });
-      await stage.commit(this.provider);
+      const saved = await stagedRuns.update(id, { saved: true, historyChainId: chain.chainId });
+      try {
+        await stage.commit(this.provider);
+      } catch (error) {
+        // If another save won after the snapshot, return its committed chain.
+        // Changes to other runs or history still require a fresh request.
+        if (error instanceof DesktopBusinessError && error.code === 'REVISION_CONFLICT') {
+          const winner = (await this.repository.list()).find(item => item.id === id && !item.deleted);
+          if (winner?.historyChainId) return winner;
+        }
+        throw error;
+      }
       return saved;
     }
     if (run.saved) return run;
-    return this.repository.update(id, { ...run, saved: true, input: redactConfiguration(run.input) });
+    return this.repository.update(id, current => {
+      if (current.status === 'running') throw new DesktopBusinessError('RUN_ACTIVE');
+      if (current.saved) return null;
+      return { saved: true, input: redactConfiguration(current.input) };
+    });
   }
 
   async close(): Promise<void> {
