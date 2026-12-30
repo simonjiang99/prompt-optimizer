@@ -672,9 +672,16 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
         case 'response.incomplete':
           if (requireCompleted) throw new Error('chatgptSubscription.incomplete')
           break
-        case 'error':
-          if (requireCompleted) throw Object.assign(new Error('Response failed'), { code: event.code || event.error?.code })
-          break
+        case 'error': {
+          const errorCode = event.code || event.error?.code
+          if (requireCompleted) throw Object.assign(new Error('Response failed'), { code: errorCode })
+          const errorMessage = event.message || event.error?.message
+          const providerErrorMessage =
+            typeof errorCode === 'string' && typeof errorMessage === 'string'
+              ? `${errorCode}: ${errorMessage}`
+              : errorMessage || (typeof errorCode === 'string' ? errorCode : 'Responses API request failed')
+          throw new APIError(providerErrorMessage)
+        }
         case 'response.error': {
           if (requireCompleted) throw Object.assign(new Error('Response failed'), { code: event.error?.code })
           throw new APIError(event.error?.message || 'Responses API request failed')
@@ -686,6 +693,7 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
     }
 
     if (requireCompleted && !completed) throw new Error('chatgptSubscription.incomplete')
+    this.flushThinkTagBuffer(callbacks, thinkState)
     await callbacks.onComplete({
       content: accumulatedContent,
       reasoning: accumulatedReasoning || undefined,
@@ -1245,6 +1253,8 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
         }
       }
 
+      this.flushThinkTagBuffer(callbacks, thinkState)
+
       await callbacks.onComplete({
         content: accumulatedContent,
         reasoning: accumulatedReasoning || undefined,
@@ -1535,6 +1545,8 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
         }
       }
 
+      this.flushThinkTagBuffer(callbacks, thinkState)
+
       // 构建完整响应
       const response: LLMResponse = {
         content: accumulatedContent,
@@ -1670,6 +1682,8 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
           this.processStreamContentWithThinkTags(content, callbacks, thinkState)
         }
       }
+
+      this.flushThinkTagBuffer(callbacks, thinkState)
 
       const response: LLMResponse = {
         content: accumulatedContent,

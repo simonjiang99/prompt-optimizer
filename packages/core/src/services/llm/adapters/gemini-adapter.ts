@@ -683,47 +683,7 @@ export class GeminiAdapter extends AbstractTextProviderAdapter {
         config: { ...generationConfig, abortSignal: callbacks.signal }
       })
 
-      let accumulatedContent = ''
-      let accumulatedReasoning = ''
-      let usage: LLMTokenUsage | undefined
-
-      for await (const chunk of responseStream) {
-        usage = normalizeGeminiUsage(chunk?.usageMetadata) ?? usage
-        let emittedContentToken = false
-
-        if (chunk.candidates?.[0]?.content?.parts) {
-          for (const part of chunk.candidates[0].content.parts) {
-            const partText = (part as any).text
-            if (!partText) {
-              continue
-            }
-
-            if ((part as any).thought) {
-              accumulatedReasoning += partText
-              callbacks.onReasoningToken?.(partText)
-            } else {
-              emittedContentToken = true
-              accumulatedContent += partText
-              callbacks.onToken(partText)
-            }
-          }
-        }
-
-        const chunkText = (chunk as any).text
-        if (chunkText && !emittedContentToken) {
-          accumulatedContent += chunkText
-          callbacks.onToken(chunkText)
-        }
-      }
-
-      await callbacks.onComplete({
-        content: accumulatedContent,
-        reasoning: accumulatedReasoning || undefined,
-        metadata: {
-          model: config.modelMeta.id,
-          ...(usage ? { usage } : {})
-        }
-      })
+      await this.consumeContentStream(responseStream, config.modelMeta.id, callbacks)
     } catch (error) {
       console.error('[GeminiAdapter] Image understanding stream failed:', error)
       callbacks.onError(error instanceof Error ? error : new Error(String(error)))
@@ -731,19 +691,65 @@ export class GeminiAdapter extends AbstractTextProviderAdapter {
     }
   }
 
+  private async consumeContentStream(
+    responseStream: AsyncIterable<any>,
+    modelId: string,
+    callbacks: StreamHandlers
+  ): Promise<void> {
+    let accumulatedContent = ''
+    let accumulatedReasoning = ''
+    let usage: LLMTokenUsage | undefined
+
+    for await (const chunk of responseStream) {
+      usage = normalizeGeminiUsage(chunk?.usageMetadata) ?? usage
+      let emittedContentToken = false
+
+      if (chunk.candidates?.[0]?.content?.parts) {
+        for (const part of chunk.candidates[0].content.parts) {
+          const partText = (part as any).text
+          if (!partText) {
+            continue
+          }
+
+          if ((part as any).thought) {
+            accumulatedReasoning += partText
+            callbacks.onReasoningToken?.(partText)
+          } else {
+            emittedContentToken = true
+            accumulatedContent += partText
+            callbacks.onToken(partText)
+          }
+        }
+      }
+
+      const chunkText = (chunk as any).text
+      if (chunkText && !emittedContentToken) {
+        accumulatedContent += chunkText
+        callbacks.onToken(chunkText)
+      }
+    }
+
+    await callbacks.onComplete({
+      content: accumulatedContent,
+      reasoning: accumulatedReasoning || undefined,
+      metadata: {
+        model: modelId,
+        ...(usage ? { usage } : {})
+      }
+    })
+  }
+
   private extractResponsePayload(response: any, modelId: string): LLMResponse {
     let textContent = ''
     let reasoning: string | undefined
     const usage = normalizeGeminiUsage(response?.usageMetadata)
+    const parts = response.candidates?.[0]?.content?.parts
 
-    // 优先使用新版 SDK 推荐的 response.text 属性
-    if ((response as any).text) {
-      textContent = (response as any).text
-    } else if (response.candidates?.[0]?.content?.parts) {
+    if (Array.isArray(parts)) {
       const contentParts: string[] = []
       const reasoningParts: string[] = []
 
-      for (const part of response.candidates[0].content.parts) {
+      for (const part of parts) {
         if ((part as any).text) {
           const text = (part as any).text
           if ((part as any).thought) {
@@ -758,7 +764,12 @@ export class GeminiAdapter extends AbstractTextProviderAdapter {
       if (reasoningParts.length > 0) {
         reasoning = reasoningParts.join('')
       }
-    } else if (response.candidates?.[0]?.content) {
+    }
+
+    // 优先使用新版 SDK 推荐的 response.text 属性
+    if ((response as any).text) {
+      textContent = (response as any).text
+    } else if (!textContent && response.candidates?.[0]?.content) {
       const content = response.candidates[0].content
       if (typeof content === 'string') {
         textContent = content
@@ -833,62 +844,25 @@ export class GeminiAdapter extends AbstractTextProviderAdapter {
         config: { ...generationConfig, abortSignal: callbacks.signal }
       })
 
-      let accumulatedContent = ''
-      let accumulatedReasoning = ''
-      let usage: LLMTokenUsage | undefined
-
-      // 遍历流式响应
-      for await (const chunk of responseStream) {
-        usage = normalizeGeminiUsage(chunk?.usageMetadata) ?? usage
-        let emittedContentToken = false
-
-        // 从 parts 中提取文本内容
-        if (chunk.candidates?.[0]?.content?.parts) {
-          for (const part of chunk.candidates[0].content.parts) {
-            const partText = (part as any).text
-            if (!partText) {
-              continue
-            }
-
-            if ((part as any).thought) {
-              // 这是思考内容
-              accumulatedReasoning += partText
-              if (callbacks.onReasoningToken) {
-                callbacks.onReasoningToken(partText)
-              }
-            } else {
-              // 这是普通内容
-              emittedContentToken = true
-              accumulatedContent += partText
-              callbacks.onToken(partText)
-            }
-          }
-        }
-
-        // 如果 SDK 只提供 chunk.text，则回退到该字段
-        const chunkText = (chunk as any).text
-        if (chunkText && !emittedContentToken) {
-          accumulatedContent += chunkText
-          callbacks.onToken(chunkText)
-        }
-      }
-
-      // 构建完整响应
-      const response: LLMResponse = {
-        content: accumulatedContent,
-        reasoning: accumulatedReasoning || undefined,
-        metadata: {
-          model: config.modelMeta.id,
-          ...(usage ? { usage } : {})
-        }
-      }
-
-      await callbacks.onComplete(response)
+      await this.consumeContentStream(responseStream, config.modelMeta.id, callbacks)
     } catch (error) {
       console.error('[GeminiAdapter] Stream error:', error)
       callbacks.onError(error instanceof Error ? error : new Error(String(error)))
       throw error // 保留原始错误堆栈
     }
+  }
+
+  /**
+   * 发送带工具调用的流式消息（覆盖基类模板方法）
+   */
+  public async sendMessageStreamWithTools(
+    messages: Message[],
+    config: TextModelConfig,
+    tools: ToolDefinition[],
+    callbacks: StreamHandlers
+  ): Promise<void> {
+    this.validateMessages(messages)
+    await this.doSendMessageStreamWithTools(messages, config, tools, callbacks)
   }
 
   /**
