@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "default_locale": "zh_CN",
   "name": "__MSG_extName__",
-  "version": "2.19.5",
+  "version": "2.20.0",
   "description": "__MSG_extDesc__",
   "icons": {
     "16": "icons/icon16.png",
@@ -21,7 +21,14 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": [],
+  "side_panel": {
+    "default_path": "index.html?surface=sidepanel"
+  },
+  "permissions": [
+    "sidePanel",
+    "contextMenus",
+    "storage"
+  ],
   "homepage_url": "https://github.com/linshenkx/prompt-optimizer",
   "author": "linshenkx",
   "content_security_policy": {
@@ -36,5 +43,6 @@
   "offline_enabled": true,
   "incognito": "split",
   "short_name": "__MSG_extShortName__",
-  "minimum_chrome_version": "88"
+  "minimum_chrome_version": "116",
+  "version_name": "2.20.0-beta.2"
 }

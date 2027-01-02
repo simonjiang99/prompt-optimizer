@@ -136,6 +136,42 @@ export const useArenaSession = defineStore('arena-session', () => {
     }
   }))
   const addImages = (images: ImageInputRef[]) => writeInput(images)
+  const addAssetImage = (assetId: string, releaseLease?: () => void) =>
+    runSessionWrite(getPiniaServices()?.preferenceService, () => queueImageStorageMaintenance(async () => {
+      const release = pauseImageStorageGc()
+      let refItem: ImageRef | null = null
+      let leaseTransferred = false
+      try {
+        const stored = await getPiniaServices()?.imageStorageService?.getMetadata(assetId)
+        if (!stored) throw new Error('arena.missingImage')
+        refItem = { id: assetId, _type: 'image-ref' }
+        state.value.images.push(refItem)
+        pendingGcResumes.add(release)
+        if (releaseLease) pendingGcResumes.add(releaseLease)
+        leaseTransferred = true
+        const saved = await persistSnapshot()
+        if (!saved) {
+          const idx = state.value.images.indexOf(refItem)
+          if (idx >= 0) state.value.images.splice(idx, 1)
+          pendingGcResumes.delete(release)
+          release()
+          if (releaseLease) { pendingGcResumes.delete(releaseLease); releaseLease() }
+        }
+        return saved
+      } catch (error) {
+        if (refItem) {
+          const idx = state.value.images.indexOf(refItem)
+          if (idx >= 0) state.value.images.splice(idx, 1)
+        }
+        pendingGcResumes.delete(release)
+        release()
+        if (releaseLease) {
+          pendingGcResumes.delete(releaseLease)
+          releaseLease()
+        }
+        throw error
+      }
+    }))
   const replaceInput = (prompt: string, images: ImageInputRef[] = []) => writeInput(images, prompt)
 
   const busy = (id: string) => state.value.results[id]?.status === 'running'
@@ -147,6 +183,7 @@ export const useArenaSession = defineStore('arena-session', () => {
     if (!busy(id) || !cancellable(id)) return
     const result = state.value.results[id]
     result.status = 'cancelled'
+    if (result.completedAt === undefined) result.completedAt = Date.now()
     getOutputDocument(result.output)?.interrupt()
     controllers.get(id)?.abort()
   }
@@ -190,8 +227,15 @@ export const useArenaSession = defineStore('arena-session', () => {
         if (!current()) return
         const stream = beginOutputStream(live.output, useArenaSession(), id)
         stream.signal.addEventListener('abort', () => {
-          if (current() && stream.document.phase === 'cancelled') { live.status = 'cancelled'; controller.abort() }
+          if (current() && stream.document.phase === 'cancelled') {
+            live.status = 'cancelled'
+            if (live.completedAt === undefined) live.completedAt = Date.now()
+            controller.abort()
+          }
         }, { once: true })
+        const markFirstToken = (token: string) => {
+          if (token.length > 0 && live.firstTokenAt === undefined) live.firstTokenAt = Date.now()
+        }
         let capturedUsage: unknown
         try {
           if (model.kind === 'image') {
@@ -201,6 +245,7 @@ export const useArenaSession = defineStore('arena-session', () => {
               : inputs.length ? await services.imageService.generateImage2Image({ ...request, inputImage: inputs[0] })
                 : await services.imageService.generateText2Image(request)
             if (!current()) return
+            live.completedAt = Date.now()
             if (output.text) stream.onToken(output.text)
             await runSessionWrite(services.preferenceService, () => queueImageStorageMaintenance(async () => {
               for (const image of output.images) {
@@ -214,8 +259,8 @@ export const useArenaSession = defineStore('arena-session', () => {
             const accepts = () => current() && !stream.signal.aborted
             const callbacks: StreamHandlers = {
               signal: stream.signal,
-              onToken: token => { if (accepts()) stream.onToken(token) },
-              onReasoningToken: token => { if (accepts()) stream.onReasoningToken(token) },
+              onToken: token => { if (accepts()) { markFirstToken(token); stream.onToken(token) } },
+              onReasoningToken: token => { if (accepts()) { markFirstToken(token); stream.onReasoningToken(token) } },
               onComplete: response => {
                 if (!accepts() || !response) return
                 if (response.metadata?.usage !== undefined) capturedUsage = response.metadata.usage
@@ -239,6 +284,7 @@ export const useArenaSession = defineStore('arena-session', () => {
         } catch (error) {
           if (current()) { live.status = 'error'; live.error = stream.document.phase === 'capacity' ? 'arena.capacity' : error instanceof Error ? error.message : String(error) }
         } finally {
+          if (state.value.results[id]?.runId === result.runId && live.completedAt === undefined) live.completedAt = Date.now()
           stream.finish(live.status === 'error')
           if (current() && live.status === 'success' && capturedUsage !== undefined) {
             setOutputTokenUsage(live.output, capturedUsage)
@@ -248,6 +294,7 @@ export const useArenaSession = defineStore('arena-session', () => {
     } catch (error) {
       if (current()) { live.status = 'error'; live.error = error instanceof Error ? error.message : String(error) }
     } finally {
+      if (state.value.results[id]?.runId === result.runId && live.completedAt === undefined) live.completedAt = Date.now()
       if (controllers.get(id) === controller) controllers.delete(id)
       pendingJobs.value--
       state.value.lastActiveAt = Date.now()
@@ -275,5 +322,5 @@ export const useArenaSession = defineStore('arena-session', () => {
     state.value.lastActiveAt = Date.now()
   }, { deep: true, flush: 'sync' })
   return { state, configurations, refreshConfigs, resolveConfig, running, lastActiveAt, saveError, hasInvalidSnapshot, saveSession, restoreSession,
-    isStale, resolveImages, addImages, replaceInput, busy, cancellable, run, runAll, stop, addContestant, removeContestant }
+    isStale, resolveImages, addImages, addAssetImage, replaceInput, busy, cancellable, run, runAll, stop, addContestant, removeContestant }
 })
